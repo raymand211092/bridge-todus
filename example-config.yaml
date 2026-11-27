@@ -1,6 +1,11 @@
 # Network-specific config options
 network:
     sidecar_url: http://127.0.0.1:8765
+    # Plantilla Go para el displayname de los usuarios de ToDus en Matrix.
+    # Variables: .Phone/.UserID (telefono), .Name (nombre en ToDus),
+    # .FullName (nombre o telefono si no hay), .Deleted (siempre false).
+    # Ejemplo estilo Telegram:
+    # displayname_template: "{{ if .Deleted }}Cuenta eliminada {{ .UserID }}{{ else }}{{ .FullName }}{{ end }} (TD)"
 
 # Config options that affect the central bridge module.
 bridge:

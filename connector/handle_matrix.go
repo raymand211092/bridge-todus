@@ -202,8 +202,14 @@ func (nc *MyNetworkClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghos
 		}
 	}
 
+	ghostName := nc.connector.renderDisplayname(DisplaynameData{
+		Phone:    phone,
+		UserID:   phone,
+		Name:     name,
+		FullName: displaynameFallback(name, phone),
+	})
 	return &bridgev2.UserInfo{
-		Name:   &name,
+		Name:   &ghostName,
 		Avatar: avatar,
 		IsBot:  isBot,
 	}, nil
@@ -284,7 +290,12 @@ func (nc *MyNetworkClient) GetChatInfo(ctx context.Context, portal *bridgev2.Por
 				// El nombre viene del sidecar (roster + getinfo); sin esto
 				// los ghosts de los grupos quedan con el telefono como nombre.
 				if member.Name != "" && member.Name != phone {
-					memberName := member.Name
+					memberName := nc.connector.renderDisplayname(DisplaynameData{
+						Phone:    phone,
+						UserID:   phone,
+						Name:     member.Name,
+						FullName: member.Name,
+					})
 					cm.UserInfo = &bridgev2.UserInfo{Name: &memberName}
 				}
 				members = append(members, cm)
@@ -390,8 +401,14 @@ func (nc *MyNetworkClient) GetChatInfo(ctx context.Context, portal *bridgev2.Por
 	}
 
 	roomType := database.RoomTypeDM
+	ghostName := nc.connector.renderDisplayname(DisplaynameData{
+		Phone:    otherPhone,
+		UserID:   otherPhone,
+		Name:     name,
+		FullName: displaynameFallback(name, otherPhone),
+	})
 	otherUserInfo := &bridgev2.UserInfo{
-		Name:   &name,
+		Name:   &ghostName,
 		Avatar: avatar,
 		IsBot:  isBot,
 	}

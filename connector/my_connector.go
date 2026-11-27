@@ -20,6 +20,7 @@ var _ bridgev2.NetworkConnector = (*MyConnector)(nil)
 type MyConnector struct {
 	log    zerolog.Logger
 	bridge *bridgev2.Bridge
+	cfg    *TodusConfig
 }
 
 func NewMyConnector(log zerolog.Logger) *MyConnector {
@@ -86,7 +87,12 @@ func (c *MyConnector) CreateLogin(ctx context.Context, user *bridgev2.User, flow
 }
 
 func (c *MyConnector) GetConfig() (string, any, configupgrade.Upgrader) {
-	return "sidecar_url: http://127.0.0.1:8765", &TodusConfig{}, nil
+	// Devolvemos siempre el mismo puntero: mxmain deserializa la seccion
+	// network del config.yaml directamente en el, asi c.cfg queda poblada.
+	if c.cfg == nil {
+		c.cfg = NewTodusConfig()
+	}
+	return "sidecar_url: http://127.0.0.1:8765", c.cfg, nil
 }
 
 func (c *MyConnector) GetBridgeInfoVersion() (int, int) {

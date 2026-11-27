@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"fmt"
+	"html"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
@@ -174,16 +175,39 @@ func (nc *MyNetworkClient) processIncomingMessage(m TodusMessage) {
 		Data: m.Body,
 		ID:   networkid.MessageID(fmt.Sprintf("todus-%s", m.ID)),
 		ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data string) (*bridgev2.ConvertedMessage, error) {
+			// Fallback clasico de respuesta: bridgev2 manda solo la relacion
+			// moderna (m.in_reply_to sin rel_type) y los clientes de
+			// escritorio (Element Web/Desktop) no la renderizan. Con el
+			// bloque <mx-reply> en el formatted_body si la muestran; Element X
+			// lo ignora y usa la relacion.
+			replyFallbackHTML := ""
+			if replyTo != nil && m.ReplyBody != "" {
+				if tm, err := portal.Bridge.DB.Message.GetFirstPartByID(ctx, portal.Receiver, replyTo.MessageID); err == nil && tm != nil {
+					quoted := html.EscapeString(m.ReplyBody)
+					if len(quoted) > 400 {
+						quoted = quoted[:400] + "…"
+					}
+					author := html.EscapeString(string(tm.SenderMXID))
+					replyFallbackHTML = fmt.Sprintf(
+						"<mx-reply><blockquote><a href=\"https://matrix.to/#/%s\">%s</a><br>%s</blockquote></mx-reply>",
+						author, author, quoted)
+				}
+			}
 			mediaURL, fileName, msgType := remoteMedia(m)
 			if mediaURL == "" {
+				content := &event.MessageEventContent{
+					MsgType: event.MsgText,
+					Body:    data,
+				}
+				if replyFallbackHTML != "" {
+					content.Format = event.FormatHTML
+					content.FormattedBody = replyFallbackHTML + "<br>" + html.EscapeString(data)
+				}
 				return &bridgev2.ConvertedMessage{
 					ReplyTo: replyTo,
 					Parts: []*bridgev2.ConvertedMessagePart{{
-						Type: event.EventMessage,
-						Content: &event.MessageEventContent{
-							MsgType: event.MsgText,
-							Body:    data,
-						},
+						Type:    event.EventMessage,
+						Content: content,
 					}},
 				}, nil
 			}
@@ -212,6 +236,14 @@ func (nc *MyNetworkClient) processIncomingMessage(m TodusMessage) {
 					MimeType: mime,
 					Size:     len(mediaData),
 				},
+			}
+			if replyFallbackHTML != "" {
+				capBody := body
+				if data != "" && data != fileName {
+					capBody = data
+				}
+				content.Format = event.FormatHTML
+				content.FormattedBody = replyFallbackHTML + "<br>" + html.EscapeString(capBody)
 			}
 			if m.ImageWidth > 0 {
 				content.Info.Width = m.ImageWidth

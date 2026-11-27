@@ -21,6 +21,7 @@ type TodusMessage struct {
 	IsGroup     bool   `json:"is_group"`
 	GroupID     string `json:"group_id"`
 	ReplyTo     string `json:"reply_to"`
+	ReplyBody   string `json:"reply_body"`
 	OriginalID  string `json:"original_id"`
 	SenderPhone string `json:"sender_phone"`
 

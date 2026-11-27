@@ -88,18 +88,17 @@ func (c *MyConnector) CreateLogin(ctx context.Context, user *bridgev2.User, flow
 
 // toDusNetworkExample es el ejemplo de la seccion network que usa
 // configupgrade como base al reescribir el config.yaml en cada arranque.
-const toDusNetworkExample = `# Network-specific config options
-network:
-    sidecar_url: http://127.0.0.1:8765
-    # Plantilla Go para el displayname de los usuarios de ToDus en Matrix.
-    # Variables: .Phone/.UserID (telefono), .Name (nombre en ToDus),
-    # .FullName (nombre o telefono si no hay), .Deleted (siempre false).
-    # Vacia = solo el nombre (o el telefono si no hay). Ejemplos:
-    #   "{{ if .Deleted }}Cuenta eliminada {{ .UserID }}{{ else }}{{ .FullName }}{{ end }} (TD)"
-    #   "{{ .FullName }} ({{ .Phone }})"
-    # La clave debe existir aqui (aunque sea vacia) para que configupgrade
-    # conserve el valor del config.yaml entre reinicios.
-    displayname_template: ""
+const toDusNetworkExample = `sidecar_url: http://127.0.0.1:8765
+# Plantilla Go para el displayname de los usuarios de ToDus en Matrix.
+# Variables: .Phone/.UserID (telefono), .Name (nombre en ToDus),
+# .FullName (nombre o telefono si no hay), .Deleted (siempre false).
+# Vacia = solo el nombre (o el telefono si no hay). Ejemplos:
+#   "{{ if .Deleted }}Cuenta eliminada {{ .UserID }}{{ else }}{{ .FullName }}{{ end }} (TD)"
+#   "{{ .FullName }} ({{ .Phone }})"
+# La clave debe existir aqui (aunque sea vacia) para que configupgrade
+# conserve el valor del config.yaml entre reinicios. SIN el encabezado
+# network: ni indentacion extra: makeFullExampleConfig lo anida el solo.
+displayname_template: ""
 `
 
 func (c *MyConnector) GetConfig() (string, any, configupgrade.Upgrader) {

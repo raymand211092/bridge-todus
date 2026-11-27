@@ -337,6 +337,8 @@ func (c *TodusHTTPClient) Groups(ctx context.Context) ([]TodusGroup, error) {
 type TodusGroupMember struct {
 	Phone string `json:"phone"`
 	Role  string `json:"role"`
+	// Nombre resuelto por el sidecar (roster + todus:users:getinfo).
+	Name string `json:"name,omitempty"`
 }
 
 // GroupInfo devuelve nombre, asunto y número de miembros de un grupo.

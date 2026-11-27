@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+	"time"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -180,7 +181,10 @@ func (nc *MyNetworkClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghos
 	}
 
 	if !configured || name == phone {
-		if contacts, err := nc.todus.Contacts(ctx, []string{phone}); err == nil {
+		guCtx, guCancel := context.WithTimeout(context.Background(), 60*time.Second)
+		contacts, err := nc.todus.Contacts(guCtx, []string{phone})
+		guCancel()
+		if err == nil {
 			for _, contact := range contacts {
 				if contact.Name != "" {
 					name = contact.Name
@@ -258,7 +262,12 @@ func (nc *MyNetworkClient) GetChatInfo(ctx context.Context, portal *bridgev2.Por
 		// Los miembros se cargan SIEMPRE, aunque la sala ya tenga nombre:
 		// antes solo se hacía cuando !NameSet y los portales creados por
 		// AutoLoadRemotes se quedaban sin perfiles/miembros en Beeper.
-		if gm, err := nc.todus.GroupMembers(ctx, groupID); err == nil {
+		// Contexto propio: el ctx del evento suele estar agotado cuando el
+		// resync llega tarde y las llamadas se saldarian sin nombres.
+		gmCtx, gmCancel := context.WithTimeout(context.Background(), 60*time.Second)
+		gm, err := nc.todus.GroupMembers(gmCtx, groupID)
+		gmCancel()
+		if err == nil {
 			seen := map[string]bool{}
 			for _, member := range gm {
 				phone := normalizePhone(member.Phone)
@@ -266,12 +275,19 @@ func (nc *MyNetworkClient) GetChatInfo(ctx context.Context, portal *bridgev2.Por
 					continue
 				}
 				seen[phone] = true
-				members = append(members, bridgev2.ChatMember{
+				cm := bridgev2.ChatMember{
 					EventSender: bridgev2.EventSender{
 						Sender: networkid.UserID(phone),
 					},
 					Membership: event.MembershipJoin,
-				})
+				}
+				// El nombre viene del sidecar (roster + getinfo); sin esto
+				// los ghosts de los grupos quedan con el telefono como nombre.
+				if member.Name != "" && member.Name != phone {
+					memberName := member.Name
+					cm.UserInfo = &bridgev2.UserInfo{Name: &memberName}
+				}
+				members = append(members, cm)
 			}
 		} else if err != nil {
 			nc.log.Warn().Err(err).Str("group_id", groupID).Msg("GetChatInfo: no se pudieron cargar miembros")
@@ -351,7 +367,11 @@ func (nc *MyNetworkClient) GetChatInfo(ctx context.Context, portal *bridgev2.Por
 
 	// El sidecar aprende nombres de las tarjetas <contact> que aparecen en
 	// los mensajes; es la única fuente automática de nombres de DM.
-	if contacts, err := nc.todus.Contacts(ctx, []string{otherPhone}); err == nil {
+	// Contexto propio: ver GroupMembers mas arriba.
+	cCtx, cCancel := context.WithTimeout(context.Background(), 60*time.Second)
+	contacts, err := nc.todus.Contacts(cCtx, []string{otherPhone})
+	cCancel()
+	if err == nil {
 		for _, contact := range contacts {
 			if contact.Name != "" {
 				name = contact.Name

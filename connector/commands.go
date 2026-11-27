@@ -26,6 +26,14 @@ func (c *MyConnector) registerCommands() {
 	}
 	proc.AddHandlers(
 		&commands.FullHandler{
+			Func: fnTodusRoot,
+			Name: "unknown-command",
+			Help: commands.HelpMeta{
+				Section:     commands.HelpSectionChats,
+				Description: "Muestra los comandos del puente de ToDus",
+			},
+		},
+		&commands.FullHandler{
 			Func:    fnTodusContacts,
 			Name:    "contacts",
 			Aliases: []string{"contactos"},
@@ -81,6 +89,20 @@ func (c *MyConnector) registerCommands() {
 		},
 	)
 	c.log.Info().Msg("Comandos de ToDus registrados")
+}
+
+// fnTodusRoot responde al prefijo a secas (!todus sin comando): el
+// procesador de bridgev2 traduce un comando vacio a "unknown-command".
+func fnTodusRoot(ce *commands.Event) {
+	ce.Reply("**Puente de ToDus** — comandos disponibles:\n" +
+		"- `$cmdprefix contacts` (`contactos`) — contactos con nombre y presencia\n" +
+		"- `$cmdprefix groups` (`grupos`) — grupos de ToDus\n" +
+		"- `$cmdprefix channels` (`canales`) — canales a los que estas suscrito\n" +
+		"- `$cmdprefix presence` (`estados`) — presencia observada\n" +
+		"- `$cmdprefix relay on|off` — activar o desactivar el relay de esta sala\n" +
+		"- `$cmdprefix relay <telefono> <mensaje>` — mensaje directo por ToDus\n" +
+		"- `$cmdprefix resync` (`offline`) — reconectar la sesion y traer mensajes offline\n" +
+		"Usa `$cmdprefix help <comando>` para el detalle de cada uno.")
 }
 
 // todusClientForEvent busca el login de ToDus asociado a la sala del comando.
@@ -219,7 +241,11 @@ func fnTodusContacts(ce *commands.Event) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "**Contactos de ToDus (%d)**\n", len(contacts))
 	for _, ct := range contacts {
-		fmt.Fprintf(&b, "- `%s` — %s", ct.Phone, presenceLabel(ct))
+		name := ct.Name
+		if name == "" {
+			name = "(sin nombre)"
+		}
+		fmt.Fprintf(&b, "- **%s** — `%s` · %s", name, ct.Phone, presenceLabel(ct))
 		if ct.Status != "" && !strings.EqualFold(ct.Status, presenceLabel(ct)) {
 			fmt.Fprintf(&b, " · %s", ct.Status)
 		}
@@ -310,6 +336,13 @@ func fnTodusGroups(ce *commands.Event) {
 	for _, g := range groups {
 		name := g.Name
 		if name == "" {
+			// El listado de grupos no trae nombres: se piden de a uno
+			// (el sidecar cachea cada respuesta 10 minutos).
+			if info, err := nc.todus.GroupInfo(ce.Ctx, g.ID); err == nil && info != nil && info.Name != "" {
+				name = info.Name
+			}
+		}
+		if name == "" {
 			name = "(sin nombre)"
 		}
 		fmt.Fprintf(&b, "- **%s** — `%s`", name, g.ID)
@@ -352,6 +385,12 @@ func fnTodusChannels(ce *commands.Event) {
 	for _, ch := range channels {
 		name := ch.Name
 		if name == "" {
+			// El sidecar cachea la info de cada canal 10 minutos.
+			if info, err := nc.todus.ChannelInfo(ce.Ctx, ch.ID, ""); err == nil && info != nil && info.Name != "" {
+				name = info.Name
+			}
+		}
+		if name == "" {
 			name = "(nombre no disponible)"
 		}
 		fmt.Fprintf(&b, "- **%s** — `%s`", name, ch.ID)
@@ -363,7 +402,6 @@ func fnTodusChannels(ce *commands.Event) {
 		}
 		b.WriteString("\n")
 	}
-	b.WriteString("\n_ToDus solo expone los IDs de los canales suscritos; los nombres requieren el enlace del canal._")
 	b.WriteString("\n_Los canales son de solo lectura por ahora._")
 	ce.Reply(strings.TrimRight(b.String(), "\n"))
 }

@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"maunium.net/go/mautrix/bridgev2"
@@ -85,5 +86,30 @@ func (nc *MyNetworkClient) AutoLoadRemotes(ctx context.Context) {
 		nc.log.Info().Str("portal", portalID).Str("name", profile.Name).
 			Msg("AutoLoadRemotes: creando portal para perfil configurado")
 		ncs(ctx, nc.login.ID, networkid.PortalID(portalID), "profile")
+	}
+
+	// Refrescar los DMs ya existentes: su ChatInfo (y con ello el nombre del
+	// contacto) solo se recalcula en un resync. Sin esto, los portales DM
+	// creados antes conservaban el telefono como nombre del ghost para siempre.
+	if portals, err := nc.bridge.DB.Portal.GetAll(ctx); err == nil {
+		dms := 0
+		for _, p := range portals {
+			if p.Receiver != nc.login.ID {
+				continue
+			}
+			pid := string(p.ID)
+			if strings.HasPrefix(pid, groupPortalPrefix) ||
+				strings.HasPrefix(pid, channelPortalPrefix) ||
+				pid == "welcome-room" || !isPhoneNumber(pid) {
+				continue
+			}
+			dms++
+			ncs(ctx, nc.login.ID, p.ID, "dm")
+		}
+		if dms > 0 {
+			nc.log.Info().Int("dms", dms).Msg("AutoLoadRemotes: DMs existentes encolados para resync de nombres")
+		}
+	} else {
+		nc.log.Warn().Err(err).Msg("AutoLoadRemotes: no se pudieron listar portales DM")
 	}
 }

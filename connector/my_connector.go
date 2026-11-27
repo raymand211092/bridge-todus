@@ -86,13 +86,33 @@ func (c *MyConnector) CreateLogin(ctx context.Context, user *bridgev2.User, flow
 	}, nil
 }
 
+// toDusNetworkExample es el ejemplo de la seccion network que usa
+// configupgrade como base al reescribir el config.yaml en cada arranque.
+const toDusNetworkExample = `sidecar_url: http://127.0.0.1:8765
+    # Plantilla Go para el displayname de los usuarios de ToDus en Matrix.
+    # Variables: .Phone/.UserID (telefono), .Name (nombre en ToDus),
+    # .FullName (nombre o telefono si no hay), .Deleted (siempre false).
+    # Sin ella, los usuarios aparecen solo con su nombre (o telefono).
+    #displayname_template: "{{ .FullName }} (TD)"
+`
+
 func (c *MyConnector) GetConfig() (string, any, configupgrade.Upgrader) {
 	// Devolvemos siempre el mismo puntero: mxmain deserializa la seccion
 	// network del config.yaml directamente en el, asi c.cfg queda poblada.
 	if c.cfg == nil {
 		c.cfg = NewTodusConfig()
 	}
-	return "sidecar_url: http://127.0.0.1:8765", c.cfg, nil
+	// IMPORTANTE: configupgrade reescribe el config.yaml a partir del base y
+	// SOLO conserva las claves que se copian aqui. Sin esto, cualquier clave
+	// (p. ej. displayname_template) se borra en el proximo reinicio.
+	upgrader := &configupgrade.StructUpgrader{
+		SimpleUpgrader: configupgrade.SimpleUpgrader(func(helper configupgrade.Helper) {
+			helper.Copy(configupgrade.Str, "sidecar_url")
+			helper.Copy(configupgrade.Str, "displayname_template")
+		}),
+		Base: toDusNetworkExample,
+	}
+	return toDusNetworkExample, c.cfg, upgrader
 }
 
 func (c *MyConnector) GetBridgeInfoVersion() (int, int) {

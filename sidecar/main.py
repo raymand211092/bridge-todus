@@ -217,6 +217,10 @@ _watchdogs: Dict[str, threading.Event] = {}
 _group_presence_threads: Dict[str, threading.Thread] = {}
 _group_presence_state: Dict[str, Any] = {}
 _WATCHDOG_INTERVAL = 60.0
+# Tras un fallo de conexión, el worker de la cola de envíos reintenta con un
+# backoff breve (en vez del default del SDK de 300s) para no dejar mensajes
+# atascados en 'pending' ni saturar la reconexión del listener.
+_SEND_RETRY_MAX_BACKOFF = 20.0
 # 10 min sin tráfico es normal en un número tranquilo (el puente privado, p. ej.)
 # que no recibe mensajes a diario. Antes (240s) el watchdog reconectaba la
 # sesión XMPP cada ~6 minutos: cada reconexión tumba la sesión y obliga a
@@ -637,13 +641,24 @@ def _make_callback(phone: str):
 
 
 def _new_queue_client(phone: str, long_token: str) -> ToDusClientWithQueue:
-    return ToDusClientWithQueue(
+    client = ToDusClientWithQueue(
         phone,
         password=long_token,
         enable_queue=True,
         queue_db_path=os.path.join(QUEUE_DB_DIR, f"{phone}.db"),
         proxy=TODUS_PROXY,
     )
+    # Cola de envíos con reintentos BREVES: backoff máximo acortado respecto
+    # al default del SDK (300s) para que, tras fallos de conexión, los mensajes
+    # pendientes no queden en la cola mucho tiempo ni se acumulen reintentos.
+    mq = getattr(client, "_message_queue", None)
+    if mq is not None:
+        try:
+            mq.max_backoff = _SEND_RETRY_MAX_BACKOFF
+            mq.auto_retry = True
+        except Exception:
+            log.debug("no se pudo ajustar max_backoff de la cola de envíos", exc_info=True)
+    return client
 
 
 def _ping_session(phone: str, timeout: float = _WATCHDOG_PING_TIMEOUT) -> bool:

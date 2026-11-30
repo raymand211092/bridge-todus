@@ -29,6 +29,126 @@ from todus.errors import TokenExpiredError
 from todus.stanzas.channels import get_my_channels_iq
 from todus.stanzas.private import message as private_message_stanza
 from todus.types import FileType
+from todus.stanzas import group as _todus_group_mod
+
+
+# --- Respuestas de grupo con el formato de la APK ---
+# El <forwarded> del SDK de grupos usa un <message type='groupchat'> generico
+# y el servidor de ToDus lo elimina al distribuir: la cita no llega nunca.
+# La APK envia un <m xmlns='jc' o= f= i= t='gc'> completo y ese si cruza.
+def _group_reply_xml_apk(reply_to_id: str, reply_body: str = "",
+                         reply_from: str = "", reply_to: str = "",
+                         reply_ts: float = 0) -> str:
+    if not reply_to_id:
+        return ""
+    from datetime import datetime, timezone
+    from todus.stanzas import replycache as _rc
+    info = _rc.lookup(reply_to_id)
+    body = reply_body or info.get("body", "")
+    frm = reply_from or info.get("from", "")
+    to = reply_to or info.get("to", "")
+    ts = reply_ts or info.get("ts", 0)
+    if ts:
+        try:
+            stamp = datetime.fromtimestamp(float(ts), timezone.utc).isoformat(timespec="milliseconds")
+        except Exception:
+            stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    else:
+        stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    # Cita de grupo (espejo de la APK): el mensaje reenviado vive en la sala,
+    # o = JID de la sala y f = JID del miembro autor del original. La cache de
+    # grupo guarda from='sala@muclight.../miembro@im.todus.cu', asi que sala y
+    # autor salen de ahi (en los mensajes de fantasmas el autor es el telefono
+    # del puente, miembro valido). Antes se invertian: o quedaba con el
+    # telefono destinatario y f con la sala, y el servidor descartaba el
+    # forwarded: la cita nunca llegaba.
+    if "@muclight" in (frm or "") or "@muc" in (frm or ""):
+        _room = (frm or "").split("/")[0]
+        _member = (frm or "").split("/", 1)[1] if "/" in (frm or "") else ""
+        _f = _member or (to or "").split("/")[0]
+        inner = (
+            f"<m xmlns='jc' o='{xml_escape(_room)}' "
+            f"f='{xml_escape(_f)}' "
+            f"i='{reply_to_id}' t='gc'>"
+            f"<b>{xml_escape(body or '')}</b><k xmlns='x8'/></m>"
+        )
+    else:
+        inner = (
+            f"<m xmlns='jc' o='{xml_escape((to or '').split('/')[0])}' "
+            f"f='{xml_escape((frm or '').split('/')[0])}' "
+            f"i='{reply_to_id}' t='gc'>"
+            f"<b>{xml_escape(body or '')}</b><k xmlns='x8'/></m>"
+        )
+    return (
+        "<forwarded xmlns='urn:xmpp:forward:0'>"
+        f"<delay xmlns='urn:xmpp:delay' stamp='{stamp}'/>"
+        f"{inner}</forwarded>"
+    )
+
+
+_todus_group_mod._reply_xml = _group_reply_xml_apk
+
+# --- Persistencia de la replycache ---
+# Las citas <forwarded> se construyen desde esta cache en memoria. Si el
+# sidecar se reinicia, los mensajes citados anteriores desaparecen y el
+# servidor de ToDus descarta el forwarded cuando llega con o/f/body vacios
+# (la cita no llega nunca). Se guarda a disco con un pequeño retardo y se
+# recarga al arrancar.
+from todus.stanzas import replycache as _replycache_mod
+
+_rc_save_timer: Optional[threading.Timer] = None
+
+
+def _replycache_load() -> None:
+    path = os.path.join(TOKEN_DIR, "replycache.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f) or {}
+        with _replycache_mod._LOCK:
+            for k, v in data.items():
+                _replycache_mod._CACHE[k] = v
+            _replycache_mod._CACHE.move_to_end(next(iter(data))) if data else None
+        log.info("replycache restaurada: %d entradas", len(data))
+    except FileNotFoundError:
+        pass
+    except Exception:
+        log.exception("no se pudo restaurar replycache")
+
+
+def _replycache_save() -> None:
+    global _rc_save_timer
+    _rc_save_timer = None
+    try:
+        with _replycache_mod._LOCK:
+            data = dict(_replycache_mod._CACHE)
+        path = os.path.join(TOKEN_DIR, "replycache.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        log.debug("no se pudo persistir replycache", exc_info=True)
+
+
+def _replycache_schedule_save() -> None:
+    global _rc_save_timer
+    if _rc_save_timer is None:
+        _rc_save_timer = threading.Timer(10.0, _replycache_save)
+        _rc_save_timer.daemon = True
+        _rc_save_timer.start()
+
+
+_rc_register_orig = _replycache_mod.register
+
+
+def _replycache_register_persist(msg_id, body="", from_jid="", to_jid="",
+                                 ts=0.0, mtype="chat"):
+    _rc_register_orig(msg_id, body=body, from_jid=from_jid, to_jid=to_jid,
+                      ts=ts, mtype=mtype)
+    _replycache_schedule_save()
+
+
+_replycache_mod.register = _replycache_register_persist
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("todus-sidecar")
@@ -59,6 +179,13 @@ _presence: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
 # Nombres/fotos aprendidos de tarjetas <contact> dentro de mensajes:
 # owner_phone -> {contact_phone: {"name": ..., "avatar_url": ...}}
 _contact_profiles: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
+# Roster (agenda) del usuario: owner_phone -> {"ts": float}
+# La resolucion de nombres vive en _refresh_roster/_fetch_user_profiles.
+_roster_cache: Dict[str, Dict[str, Any]] = {}
+# Telefonos cuyo perfil no devolvio nombre: "owner:contact" -> ts
+_profile_negative: Dict[str, float] = {}
+_profile_lock = threading.Lock()
+_contacts_logged = set()
 # Peticiones IQ pendientes: "phone:msg_id" -> {"event": Event, "stanza": dict|None}
 _iq_waiters: Dict[str, Dict[str, Any]] = {}
 
@@ -119,6 +246,37 @@ os.makedirs(TOKEN_DIR, exist_ok=True)
 # bajo el mismo _inbox_lock con el que se escriben, para no hayar carreras.
 INBOX_DIR = os.environ.get("TODUS_INBOX_DIR", "/opt/todus-service/inbox")
 os.makedirs(INBOX_DIR, exist_ok=True)
+
+# Telefonos conocidos por owner (persistido): sirve para precargar perfiles
+# al arrancar, de modo que /contacts del puente responda rapido incluso con
+# el servidor de ToDus lento.
+KNOWN_FILE = os.path.join(TOKEN_DIR, "known_contacts.json")
+_known_contacts: Dict[str, set] = defaultdict(set)
+try:
+    with open(KNOWN_FILE, encoding="utf-8") as f:
+        for k, v in (json.load(f) or {}).items():
+            _known_contacts[k] = set(v)
+except Exception:
+    pass
+
+
+def _remember_phones(phone: str, phones) -> None:
+    known = _known_contacts[phone]
+    added = False
+    for p in phones:
+        p = _jid_phone(p)
+        if p and p not in known:
+            known.add(p)
+            added = True
+    if not added:
+        return
+    try:
+        tmp = KNOWN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({k: sorted(v) for k, v in _known_contacts.items()}, f)
+        os.replace(tmp, KNOWN_FILE)
+    except Exception:
+        log.exception("no se pudo persistir known_contacts")
 
 
 # ---------- Modelos ----------
@@ -409,6 +567,32 @@ def _make_callback(phone: str):
                 log.info("[%s] nombre de contacto aprendido: %s -> %s",
                          phone, contact_phone, contact_name)
 
+        # Cola offline: descartar lo mas viejo que el corte configurado para
+        # no inundar Matrix con el historico completo en cada reconexion.
+        offline_ts = str(msg.get("offline_ts") or "").strip()
+        if offline_ts.isdigit():
+            # Acusar al servidor (t:offline:del) SIEMPRE, incluso si el
+            # mensaje se descarta por antiguedad: sin acuse la cola offline
+            # nunca se drena y los mensajes se re-entregan en cada
+            # reconexion (mecanismo de la APK).
+            _queue_offline_ack(phone, msg.get("id"))
+            max_age_h = float(os.environ.get("TODUS_OFFLINE_MAX_AGE_HOURS", "48"))
+            if max_age_h > 0:
+                age_h = (time.time() - int(offline_ts) / 1000.0) / 3600.0
+                if age_h > max_age_h:
+                    log.info("[%s] offline antiguo descartado: edad=%.0fh from=%s id=%s",
+                             phone, age_h, msg.get("from"), msg.get("id"))
+                    return
+
+        # Cuerpo del mensaje citado (para el fallback <mx-reply> de Matrix).
+        if msg.get("reply_to") and msg.get("raw"):
+            _mfw = re.search(r"<forwarded\b[^>]*>(.*?)</forwarded>",
+                             msg["raw"], re.DOTALL)
+            if _mfw:
+                _inner_b = re.search(r"<b>(.*?)</b>", _mfw.group(1), re.DOTALL)
+                if _inner_b:
+                    msg["reply_body"] = xml_unescape(_inner_b.group(1))
+
         body = msg.get("body") or ""
         msg_type = (msg.get("type") or "").lower()
 
@@ -501,6 +685,156 @@ def _force_reconnect(phone: str) -> None:
             raw.close()
     except Exception:
         pass
+    # Al volver la conexion, pedir la cola offline acumulada.
+    _request_offline(phone)
+
+
+def _request_offline(phone: str, attempts: int = 3) -> None:
+    """Pide al servidor la cola offline (<todus_offline>).
+
+    Sin esta peticion el servidor NUNCA entrega los mensajes recibidos
+    mientras la sesion estuvo fuera, ni los broadcasts de bots oficiales
+    (unehabana, catalogo, ...): la app de escritorio lo hace tras cada
+    conexion y por eso ella si los recibe.
+    """
+
+    def _run():
+        for attempt in range(1, attempts + 1):
+            try:
+                if not _ensure_listener(phone, timeout=25.0):
+                    log.warning("[%s] offline: listener no listo (intento %d/%d)",
+                                phone, attempt, attempts)
+                    time.sleep(5.0)
+                    continue
+                # El servidor no responde a este IQ: exito = enviado.
+                _send_iq_nowait(
+                    phone,
+                    "<iq i='%s' t='get'><query xmlns='t:offline'/></iq>"
+                    % uuid.uuid4().hex,
+                )
+                log.info("[%s] offline: cola pedida (intento %d)", phone, attempt)
+                return
+            except Exception:
+                log.exception("[%s] offline: fallo al pedir la cola (intento %d)",
+                              phone, attempt)
+                time.sleep(5.0)
+        log.warning("[%s] offline: no se pudo pedir la cola tras %d intentos",
+                    phone, attempts)
+
+    threading.Thread(target=_run, name=f"todus-offline-{phone}", daemon=True).start()
+
+
+def _send_iq_nowait(phone: str, iq_xml: str) -> None:
+    """Envia un IQ sin esperar respuesta.
+
+    Los IQ de la cola offline (t:offline / t:offline:del) NO reciben
+    respuesta del servidor, asi que esperarla solo retendria el lock de IQs
+    del telefono durante todo el timeout, frenando los demas IQ (media,
+    grupos, sonda del watchdog). Se respeta el mismo espaciado entre IQ.
+    """
+    entry = _state.get(phone) or {}
+    client = entry.get("client")
+    if client is None:
+        raise RuntimeError("usuario no logueado")
+    if not _ensure_listener(phone, timeout=30.0):
+        raise RuntimeError("listener no conectado")
+    with _iq_locks[phone]:
+        last = _iq_last_at.get(phone, 0.0)
+        wait = 0.15 - (time.time() - last)
+        if wait > 0:
+            time.sleep(wait)
+        _iq_last_at[phone] = time.time()
+        client.send_stanza(iq_xml)
+
+
+# --- Acuse de la cola offline (t:offline:del) ---
+# La APK, tras recibir mensajes de la cola offline, acumula los ids de stanza
+# en un lote (maximo 60, IMManager.BATCH_SIZE_LIMIT) con debounce de 2s
+# (IMManager.DEBOUNCE_TIME_MS) y confirma con:
+#   <iq t='set'><query xmlns='t:offline:del'><id>...</id>...</query></iq>
+# Sin este acuse el servidor NUNCA drena la cola: re-entrega los mismos
+# mensajes offline en cada reconexion (y los descartados por edad vuelven
+# para siempre). Se acusan TODOS los mensajes offline, incluso los que se
+# descartan por antiguedad.
+_OFFLINE_ACK_BATCH_LIMIT = 60
+_OFFLINE_ACK_DEBOUNCE_S = 2.0
+_offline_ack_ids: Dict[str, set] = defaultdict(set)
+_offline_ack_lock = threading.Lock()
+_offline_ack_timers: Dict[str, Optional[threading.Timer]] = {}
+
+
+def _send_offline_ack_batch(phone: str) -> None:
+    """Envia un lote de ids acumulados en <query xmlns='t:offline:del'/>."""
+    with _offline_ack_lock:
+        ids = set(_offline_ack_ids.get(phone) or ())
+        _offline_ack_ids[phone] = set()
+        timer = _offline_ack_timers.get(phone)
+        _offline_ack_timers[phone] = None
+    if timer is not None:
+        timer.cancel()
+    if not ids:
+        return
+    id_list = sorted(ids)
+
+    def _run():
+        try:
+            if not _ensure_listener(phone, timeout=25.0):
+                log.warning("[%s] offline-ack: listener no listo, ids=%d",
+                            phone, len(id_list))
+                # Devolver los ids a la cola para reintentarlos luego.
+                with _offline_ack_lock:
+                    _offline_ack_ids[phone].update(id_list)
+                return
+            inner = "".join("<id>%s</id>" % xml_escape(i) for i in id_list)
+            _send_iq_nowait(
+                phone,
+                "<iq i='%s' t='set'><query xmlns='t:offline:del'>%s</query></iq>"
+                % (uuid.uuid4().hex, inner),
+            )
+            log.info("[%s] offline-ack: %d ids confirmados al servidor",
+                     phone, len(id_list))
+        except Exception:
+            log.exception("[%s] offline-ack: fallo al confirmar %d ids",
+                          phone, len(id_list))
+            with _offline_ack_lock:
+                _offline_ack_ids[phone].update(id_list)
+
+    threading.Thread(target=_run, name=f"todus-offline-ack-{phone}", daemon=True).start()
+
+
+def _queue_offline_ack(phone: str, stanza_id: str) -> None:
+    """Acumula el id de un mensaje offline en el lote de confirmacion.
+
+    Replica la APK: lote maximo de 60 ids con envio inmediato al alcanzar el
+    limite, y debounce de 2s para el resto."""
+    sid = str(stanza_id or "").strip()
+    if not sid:
+        return
+    with _offline_ack_lock:
+        bucket = _offline_ack_ids.setdefault(phone, set())
+        if sid in bucket:
+            return
+        bucket.add(sid)
+        if len(bucket) >= _OFFLINE_ACK_BATCH_LIMIT:
+            # Limite alcanzado: envio inmediato (como la APK).
+            timer = _offline_ack_timers.get(phone)
+            _offline_ack_timers[phone] = None
+        else:
+            timer = _offline_ack_timers.get(phone)
+            if timer is not None:
+                timer.cancel()
+            timer = threading.Timer(
+                _OFFLINE_ACK_DEBOUNCE_S,
+                lambda: _send_offline_ack_batch(phone),
+            )
+            timer.daemon = True
+            _offline_ack_timers[phone] = timer
+    if len(bucket) >= _OFFLINE_ACK_BATCH_LIMIT:
+        if timer is not None:
+            timer.cancel()
+        _send_offline_ack_batch(phone)
+    elif timer is not None:
+        timer.start()
 
 
 def _shared_sock_ready(phone: str) -> bool:
@@ -684,6 +1018,7 @@ def _start_listener(phone: str, client: ToDusClientWithQueue, long_token: str) -
                     _state[phone]["client"] = new_client
                     client = new_client
                     log.info("[%s] Reautenticación exitosa, JWT renovado", phone)
+                    _request_offline(phone)
                 except Exception as e:
                     log.exception("[%s] Falló la reautenticación: %s", phone, e)
                     stop_event.wait(30)
@@ -697,6 +1032,10 @@ def _start_listener(phone: str, client: ToDusClientWithQueue, long_token: str) -
     t = threading.Thread(target=run, name=f"todus-listen-{phone}", daemon=True)
     t.start()
     _start_group_presence(phone)
+    # Precargar nombres en background: /contacts del puente los encontrara
+    # ya cacheados aunque llegue justo tras el arranque.
+    threading.Thread(target=_prefetch_names, args=(phone,),
+                     name=f"todus-prefetch-{phone}", daemon=True).start()
     return stop_event
 
 
@@ -844,6 +1183,193 @@ def _fetch_group_info(phone: str, group_id: str, timeout: float = 6.0) -> tuple[
             _group_info_cache[cache_key] = {"ts": time.time(), "info": info, "raw": raw}
             return info, raw
     return {}, last_raw
+
+
+# ---------- Nombres de usuario ----------
+# ToDus no manda el nombre en los mensajes ni en los miembros de un grupo:
+# solo el telefono. La app oficial lo resuelve con dos IQ:
+#   * roster (todus:roster:list:2): la agenda propia, con alias en base64.
+#   * todus:users:getinfo: perfil publico de hasta 30 usuarios por peticion.
+# El servidor solo contesta estos IQ con el formato corto de la app
+# (<iq i='..' t='get'>); con type=/to= devuelve un result vacio.
+_PROFILE_TTL = 6 * 3600.0
+_PROFILE_RETRY_TTL = 60.0
+_PROFILE_NEGATIVE_TTL = 30 * 60.0
+_PROFILE_BATCH = 30
+
+
+def _clean_alias(text: str) -> str:
+    """Decodifica entidades XML numericas (&#xA;) y colapsa espacios."""
+    if not text:
+        return ""
+    text = re.sub(r"&#x([0-9a-fA-F]+);",
+                  lambda m: chr(int(m.group(1), 16)), text)
+    text = re.sub(r"&#(\d+);",
+                  lambda m: chr(int(m.group(1))), text)
+    text = xml_unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _decode_alias(value: str) -> str:
+    """El alias viaja en base64 (sin padding); a veces llega en claro."""
+    raw = xml_unescape((value or "").strip())
+    if not raw:
+        return ""
+    try:
+        decoded = base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8")
+    except Exception:
+        return _clean_alias(raw)
+    if decoded and not re.search(r"[\u0000-\u0008\u000B\u000C\u000E-\u001F]", decoded):
+        return _clean_alias(decoded)
+    return _clean_alias(raw)
+
+
+def _attr(tag: str, name: str) -> str:
+    m = re.search(r"\b" + re.escape(name) + r"=(['\"])(.*?)\1", tag)
+    return m.group(2) if m else ""
+
+
+def _refresh_roster(phone: str) -> None:
+    """Carga la agenda del usuario y guarda el alias de cada contacto."""
+    cached = _roster_cache.get(phone)
+    now = time.time()
+    if cached and now - cached["ts"] < _PROFILE_TTL:
+        return
+    resp = _send_iq_retry(
+        phone,
+        lambda: "<iq i='%s' t='get'>"
+                "<query xmlns='todus:roster:list:2' limit='500' offset='0'/></iq>"
+                % secrets.token_hex(8),
+        attempts=2,
+        timeout=8.0,
+    ) or {}
+    raw = resp.get("raw") or ""
+    if "roster:list" not in raw:
+        # Si falla no conviene martellar: reintentar en un minuto.
+        _roster_cache[phone] = {"ts": now - _PROFILE_TTL + _PROFILE_RETRY_TTL}
+        log.warning("[%s] roster sin respuesta", phone)
+        return
+    count = 0
+    phones_seen: List[str] = []
+    profiles = _contact_profiles[phone]
+    for tag in re.findall(r"<contact\b[^>]*>", raw):
+        contact_phone = _jid_phone(_attr(tag, "phone"))
+        if contact_phone and contact_phone not in phones_seen:
+            phones_seen.append(contact_phone)
+        alias = _decode_alias(_attr(tag, "alias"))
+        if contact_phone and alias:
+            profiles.setdefault(contact_phone, {})["name"] = alias
+            count += 1
+    _roster_cache[phone] = {"ts": now, "phones": phones_seen}
+    log.info("[%s] roster cargado: %d contactos con nombre", phone, count)
+
+
+def _fetch_user_profiles(phone: str, phones: List[str]) -> int:
+    """Pide a getinfo el perfil de los telefonos sin nombre conocido."""
+    profiles = _contact_profiles[phone]
+    missing: List[str] = []
+    now = time.time()
+    for c in phones:
+        c_phone = _jid_phone(c)
+        if not c_phone or profiles.get(c_phone, {}).get("name"):
+            continue
+        if now - _profile_negative.get(f"{phone}:{c_phone}", 0) < _PROFILE_NEGATIVE_TTL:
+            continue
+        if c_phone not in missing:
+            missing.append(c_phone)
+    def _getinfo_batch(batch: List[str]) -> int:
+        iq = ("<iq i='%s' t='get'><query xmlns='todus:users:getinfo' users='%s'/></iq>"
+              % (secrets.token_hex(8), xml_escape(",".join(batch))))
+        raw = ""
+        # Un reintento extra: cuando el servidor esta cargado responde sin
+        # usuarios; eso no significa que los perfiles no existan.
+        for attempt in range(2):
+            try:
+                resp = _send_iq_and_wait(phone, iq, timeout=10.0) or {}
+            except Exception as e:
+                log.warning("[%s] getinfo fallo: %s", phone, e)
+                resp = {}
+            raw = resp.get("raw") or ""
+            if "<user" in raw:
+                break
+            time.sleep(1.0)
+        returned = set()
+        for tag in re.findall(r"<user\b[^>]*>", raw):
+            username = _jid_phone(_attr(tag, "username"))
+            if not username:
+                continue
+            returned.add(username)
+            alias = _decode_alias(_attr(tag, "alias"))
+            entry = profiles.setdefault(username, {})
+            if alias:
+                entry["name"] = alias
+            # Las fotos van firmadas en s3/profile.todus.cu; solo si se pide.
+            pic = _attr(tag, "pic_thumb_url") or _attr(tag, "pic_url")
+            if pic and os.environ.get("TODUS_PROFILE_AVATARS") == "1":
+                entry["avatar_url"] = pic.replace("s3.todus.cu", "profile.todus.cu")
+        log.info("[%s] getinfo: %d pedidos, %d devueltos", phone, len(batch), len(returned))
+        return len(returned)
+
+    for i in range(0, len(missing), _PROFILE_BATCH):
+        batch = missing[i:i + _PROFILE_BATCH]
+        _getinfo_batch(batch)
+        # El servidor omite usuarios de los lotes grandes segun la carga:
+        # reintentar el subconjunto faltante en lotes mas pequenos antes de
+        # darlo por 'sin nombre'.
+        pend = [p for p in batch if not profiles.get(p, {}).get("name")]
+        for round_ in range(2):
+            if not pend:
+                break
+            chunk_size = max(1, len(pend) // 2)
+            for j in range(0, len(pend), chunk_size):
+                _getinfo_batch(pend[j:j + chunk_size])
+                time.sleep(0.3)
+            pend = [p for p in pend if not profiles.get(p, {}).get("name")]
+        # Cache negativa solo tras agotar los reintentos.
+        for p in pend:
+            _profile_negative[f"{phone}:{p}"] = time.time()
+    return len(missing)
+
+
+def _prefetch_names(phone: str, attempts: int = 10) -> None:
+    """Precarga roster + perfiles para que /contacts responda al instante.
+
+    Sin esto, la primera rafaga de /contacts del puente tras un reinicio
+    pisa el timeout HTTP del puente (30s) mientras el sidecar carga roster
+    y perfiles, y los ghosts de DM quedan con el telefono como nombre.
+    """
+    for _ in range(attempts):
+        if (_state.get(phone) or {}).get("client"):
+            break
+        time.sleep(2.0)
+    try:
+        _refresh_roster(phone)
+        phones = list(_known_contacts.get(phone) or set())
+        phones += [p for p in (_roster_cache.get(phone) or {}).get("phones") or []
+                   if p not in phones]
+        if phones:
+            _fetch_user_profiles(phone, phones)
+        log.info("[%s] prefetch de nombres listo (%d contactos)", phone, len(phones))
+    except Exception:
+        log.exception("[%s] prefetch de nombres fallo", phone)
+
+
+def _resolve_names(phone: str, phones: List[str]) -> None:
+    """Rellena _contact_profiles con roster + getinfo. Nunca rompe al caller."""
+    try:
+        with _profile_lock:
+            _refresh_roster(phone)
+            _fetch_user_profiles(phone, phones)
+    except Exception:
+        log.exception("[%s] no se pudieron resolver nombres", phone)
+
+
+def _attach_names(phone: str, members: List[Dict[str, str]]) -> None:
+    profiles = _contact_profiles.get(phone, {})
+    for m in members:
+        prof = profiles.get(m.get("phone") or "") or {}
+        m["name"] = prof.get("name") or ""
+        m["avatar_url"] = prof.get("avatar_url") or ""
 
 
 # ---------- Endpoints ----------
@@ -997,6 +1523,13 @@ def send_message(body: SendMessageBody):
         raise HTTPException(503, "listener no conectado; reintenta")
     try:
         with _send_locks[body.phone]:
+            if body.reply_to:
+                from todus.stanzas.replycache import lookup as _rc_lookup_dm
+                if not _rc_lookup_dm(body.reply_to):
+                    _replycache_mod.register(body.reply_to, body="…",
+                                             from_jid=_jid_phone(body.phone) + "@im.todus.cu",
+                                             to_jid=_jid_phone(body.to) + "@im.todus.cu",
+                                             ts=time.time(), mtype="chat")
             msg_id = entry["client"].send_message_queued(
                 body.to, body.message, body.reply_to or "")
         try:
@@ -1027,8 +1560,35 @@ def send_group_message(body: SendGroupBody):
             groups = entry["client"].groups
             if not groups.is_joined(body.group_id):
                 groups.join(body.group_id)
-            msg_id = groups.send_message(
-                body.group_id, body.message, reply_to_id=body.reply_to or "")
+            # Enviar por el SOCKET COMPARTIDO (como los DMs): por la sesion
+            # efimera del SDK el servidor despacha el mensaje de grupo SIN el
+            # bloque <forwarded> y la cita nunca llega al resto.
+            msg_id = uuid.uuid4().hex
+            group_jid = f"{body.group_id}@muclight.im.todus.cu"
+            # Si el mensaje citado no esta en la cache (p. ej. recibido antes
+            # de un reinicio), el forwarded saldria con o/f/body vacios y el
+            # servidor lo descartaria: registrar una entrada sintetica para
+            # que la cita al menos cruce.
+            if body.reply_to:
+                from todus.stanzas.replycache import lookup as _rc_lookup
+                if not _rc_lookup(body.reply_to):
+                    _replycache_mod.register(body.reply_to, body="…",
+                                             from_jid=group_jid,
+                                             to_jid=group_jid,
+                                             ts=time.time(), mtype="gc")
+            stanza_xml = todus_stanza.group_message(
+                group_jid, body.message, msg_id=msg_id,
+                reply_to_id=body.reply_to or "")
+            entry["client"].send_stanza(stanza_xml)
+        try:
+            from todus.stanzas.replycache import register as _reg_grp
+            _reg_grp(str(msg_id), body=body.message,
+                     from_jid=(f"{body.group_id}@muclight.im.todus.cu/"
+                               f"{_jid_phone(body.phone)}@im.todus.cu"),
+                     to_jid=f"{body.group_id}@muclight.im.todus.cu",
+                     ts=time.time(), mtype="gc")
+        except Exception:
+            log.debug("no se pudo registrar reply saliente de grupo", exc_info=True)
     except Exception as e:
         log.exception("send_group_message falló %s -> %s", body.phone, body.group_id)
         raise HTTPException(500, f"send_group_message falló: {e}")
@@ -1267,6 +1827,11 @@ def contacts(body: ContactsBody):
     phone = body.phone.strip()
     known = _presence.get(phone, {})
     phones = list(dict.fromkeys([*(body.contacts or []), *known.keys()]))
+    _remember_phones(phone, phones)
+    if phone not in _contacts_logged:
+        _contacts_logged.add(phone)
+        log.info("[%s] /contacts: el puente pregunta por %d telefonos", phone, len(phones))
+    _resolve_names(phone, phones)
     out: List[Dict[str, Any]] = []
     profiles = _contact_profiles.get(phone, {})
     for c in phones:
@@ -1360,6 +1925,7 @@ def group_members(body: GroupInfoBody):
         age = time.time() - cached["ts"]
         ttl = _GROUP_CACHE_TTL if cached.get("members") else _group_members_negative_ttl
         if age < ttl:
+            _attach_names(phone, cached["members"])
             return {
                 "members": cached["members"],
                 "cached": True,
@@ -1403,6 +1969,9 @@ def group_members(body: GroupInfoBody):
                     "phone": ph.split("@")[0].split("/")[0],
                     "role": attrs.get("affiliation") or attrs.get("role") or "",
                 })
+    if members:
+        _resolve_names(phone, [m["phone"] for m in members])
+        _attach_names(phone, members)
     _group_members_cache[cache_key] = {
         "ts": time.time(),
         "members": members,
@@ -1473,7 +2042,44 @@ def _download_media_bytes(phone: str, url: str) -> tuple[bytes, str]:
     headers = _download_headers(client.token if _needs_auth(real) else "")
     resp = client.session.get(real, headers=headers, timeout=120)
     resp.raise_for_status()
-    return resp.content, real
+    data = resp.content
+    # S3 devuelve HTTP 200 con un XML de error cuando la URL expiro/no esta
+    # firmada; NO aceptar eso como contenido del adjunto.
+    ct = (resp.headers.get("Content-Type") or "").lower()
+    if data[:5] == b"<?xml" or "application/xml" in ct or "text/xml" in ct:
+        raise HTTPException(502, "S3 AccessDenied: la URL del adjunto no se pudo resolver")
+    return data, real
+
+
+def _transcode_voice(data: bytes) -> bytes:
+    """Convierte audio 3GP/AMR de ToDus a OGG/Opus (Beeper no reproduce AMR).
+
+    Si no hay ffmpeg o la conversion falla, devuelve los bytes originales.
+    """
+    is_3gp = len(data) > 12 and data[4:8] == b"ftyp"
+    is_amr = data[:6] == b"#!AMR\n" or data[:6] == b"#!AMR-"
+    if not (is_3gp or is_amr):
+        return data
+    import shutil as _shutil
+    import subprocess as _subprocess
+    ffmpeg = _shutil.which("ffmpeg")
+    if not ffmpeg:
+        log.warning("media: audio AMR/3GP pero ffmpeg no disponible; se envia original")
+        return data
+    try:
+        proc = _subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error",
+             "-i", "pipe:0", "-c:a", "libopus", "-b:a", "24k", "-f", "ogg", "pipe:1"],
+            input=data, capture_output=True, timeout=60)
+        if proc.returncode == 0 and proc.stdout:
+            log.info("media: audio %s -> OGG/Opus (%d -> %d bytes)",
+                     "3gp" if is_3gp else "amr", len(data), len(proc.stdout))
+            return proc.stdout
+        log.warning("media: ffmpeg fallo (%s); se envia original",
+                    proc.stderr[-200:])
+    except Exception:
+        log.warning("media: transcode excepcion; se envia original", exc_info=True)
+    return data
 
 
 @app.post("/media")
@@ -1481,6 +2087,7 @@ def media(body: MediaBody):
     """Sirve los bytes de un adjunto de ToDus al puente Go (mismo host)."""
     try:
         data, _real = _download_media_bytes(body.phone, body.url)
+        data = _transcode_voice(data)
     except HTTPException:
         raise
     except Exception as e:
@@ -1516,6 +2123,7 @@ def send_media(body: SendMediaBody):
         raw = base64.b64decode(body.data)
         if not raw:
             raise HTTPException(400, "data vacia")
+
         kind = (body.kind or "file").lower()
         ft_map = {
             "image": FileType.PICTURE,
@@ -1525,6 +2133,25 @@ def send_media(body: SendMediaBody):
             "file": FileType.FILE,
         }
         file_type = ft_map.get(kind, FileType.FILE)
+        # Stickers/imagenes WebP/PNG: la app de ToDus no renderiza WebP en los
+        # chats; convertir a JPEG antes de subir.
+        if kind == "image" and (
+            (raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
+            or raw[:8] == b"\x89PNG\r\n\x1a\n"
+        ):
+            try:
+                from PIL import Image
+                import io as _io
+                img = Image.open(_io.BytesIO(raw)).convert("RGB")
+                buf = _io.BytesIO()
+                img.save(buf, format="JPEG", quality=90)
+                raw = buf.getvalue()
+                body.file_name = (body.file_name or "image").rsplit(".", 1)[0] + ".jpg"
+                log.info("[%s] media: imagen WebP/PNG convertida a JPEG (%d bytes)",
+                         body.phone, len(raw))
+            except Exception:
+                log.warning("no se pudo convertir imagen a JPEG; se envia original",
+                            exc_info=True)
         mid = secrets.token_hex(16)
         to_jid = body.to if "@" in body.to else body.to + (
             "@muclight.im.todus.cu" if body.is_group else "@im.todus.cu")
@@ -1557,7 +2184,26 @@ def send_media(body: SendMediaBody):
                     )
                     up_resp.raise_for_status()
                     log.info("[%s] media[%d]: subido a S3 (%d)", body.phone, attempt + 1, up_resp.status_code)
-                    if kind == "image":
+                    if body.is_group:
+                        # MUC Light exige stanzas t='gc' con los builders de
+                        # grupo; los privados (t='c') el servidor las acepta
+                        # con tdack pero NO las distribuye a los miembros.
+                        if kind == "image":
+                            stanza = todus_stanza.group_image_message(
+                                to_jid, down_url, body.file_name, len(raw),
+                                body.width, body.height, "", body.caption, msg_id=mid)
+                        elif kind == "video":
+                            stanza = todus_stanza.group_video_message(
+                                to_jid, down_url, secrets.token_hex(16), body.file_name,
+                                len(raw), body.duration, body.width, body.height, "",
+                                body.caption, msg_id=mid)
+                        else:
+                            # Archivo; la nota de voz tambien va como archivo
+                            # (el SDK no tiene builder de voz para grupos).
+                            stanza = todus_stanza.group_file_message(
+                                to_jid, down_url, body.file_name, len(raw),
+                                body.caption, msg_id=mid)
+                    elif kind == "image":
                         stanza = todus_stanza.image_message(
                             to_jid, down_url, body.file_name, len(raw),
                             body.width, body.height, "", body.caption, msg_id=mid)
@@ -1579,6 +2225,18 @@ def send_media(body: SendMediaBody):
                     with client._xmpp_session(client.token) as sock:
                         sock.sendall(stanza.encode())
                     log.info("[%s] media[%d]: stanza escrita", body.phone, attempt + 1)
+                    try:
+                        from todus.stanzas.replycache import register as _reg_med
+                        _reg_med(mid, body=body.caption or body.file_name,
+                                 from_jid=(f"{body.group_id}@muclight.im.todus.cu/"
+                                           f"{_jid_phone(body.phone)}@im.todus.cu")
+                                 if body.is_group else
+                                 f"{_jid_phone(body.phone)}@im.todus.cu",
+                                 to_jid=to_jid,
+                                 ts=time.time(),
+                                 mtype="gc" if body.is_group else "chat")
+                    except Exception:
+                        log.debug("no se pudo registrar media en replycache", exc_info=True)
                 last_err = None
                 break
             except Exception as e:
@@ -1818,6 +2476,7 @@ def _restore_phone(phone: str) -> bool:
         _state[phone] = {"client": client, "token": token, "stop_event": stop_event}
         _start_watchdog(phone)
         log.info("[%s] sesión restaurada desde disco", phone)
+        _request_offline(phone)
         return True
     except Exception as e:
         log.warning("[%s] no se pudo restaurar la sesión: %s", phone, e)
@@ -1864,6 +2523,7 @@ def _session_guard() -> None:
 
 @app.on_event("startup")
 def _startup_restore() -> None:
+    _replycache_load()
     # Sincrono: uvicorn no abre el puerto hasta que terminen los handlers de
     # startup, asi el puente nunca llama a /login a la vez que la restauracion.
     try:
@@ -1878,3 +2538,4 @@ def _startup_restore() -> None:
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("TODUS_PORT", "8765")))
+

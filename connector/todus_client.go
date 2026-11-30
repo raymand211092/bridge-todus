@@ -25,6 +25,10 @@ type TodusMessage struct {
 	OriginalID  string `json:"original_id"`
 	SenderPhone string `json:"sender_phone"`
 
+	// Reenvio (stanza <resend xmlns='resend:n'>): mensaje y dueno original.
+	ForwardID    string `json:"forward_id"`
+	ForwardOwner string `json:"forward_owner"`
+
 	// OfflineTS es el ts (ms epoch) de <todus_offline> cuando el
 	// servidor reentrega la cola offline. 0/vacio = mensaje en vivo.
 	OfflineTS string `json:"offline_ts"`

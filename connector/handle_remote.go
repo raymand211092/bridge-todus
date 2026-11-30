@@ -10,6 +10,7 @@ import (
 	"maunium.net/go/mautrix/event"
 	"net/http"
 	"strings"
+	"sync"
 )
 
 // remoteMedia extrae la URL, el nombre y el tipo de Matrix de un adjunto ToDus.
@@ -45,6 +46,37 @@ func remoteMedia(m TodusMessage) (string, string, event.MessageType) {
 		return m.URL, name, event.MsgFile
 	}
 	return "", "", event.MsgText
+}
+
+
+var forwardNameCache = struct {
+	sync.Mutex
+	m map[string]string
+}{m: make(map[string]string)}
+
+// forwardOwnerLabel resuelve el nombre del dueno original de un reenvio
+// (<resend uowner='...'>) via /contacts del sidecar (resuelve bots de
+// profiles.json y alias de usuarios); cachea el resultado.
+func (nc *MyNetworkClient) forwardOwnerLabel(ctx context.Context, owner string) string {
+	o := strings.TrimSpace(owner)
+	local := o
+	if i := strings.Index(o, "@"); i > 0 {
+		local = o[:i]
+	}
+	forwardNameCache.Lock()
+	if name, ok := forwardNameCache.m[local]; ok {
+		forwardNameCache.Unlock()
+		return name
+	}
+	forwardNameCache.Unlock()
+	name := local
+	if contacts, err := nc.todus.Contacts(ctx, []string{local}); err == nil && len(contacts) > 0 && contacts[0].Name != "" {
+		name = contacts[0].Name
+	}
+	forwardNameCache.Lock()
+	forwardNameCache.m[local] = name
+	forwardNameCache.Unlock()
+	return name
 }
 
 // processIncomingMessage convierte un mensaje de ToDus en un evento de Matrix.
@@ -193,15 +225,39 @@ func (nc *MyNetworkClient) processIncomingMessage(m TodusMessage) {
 						author, author, quoted)
 				}
 			}
-			mediaURL, fileName, msgType := remoteMedia(m)
+			forwardText := ""
+			forwardHTML := ""
+			if m.ForwardOwner != "" {
+				fname := nc.forwardOwnerLabel(ctx, m.ForwardOwner)
+				forwardText = "Reenviado de " + fname + "\n"
+				forwardHTML = "<em>Reenviado de " + html.EscapeString(fname) + "</em><br>"
+			}
+						if replyTo != nil {
+				nc.log.Debug().Str("reply_to", string(replyTo.MessageID)).
+					Str("reply_body", m.ReplyBody).
+					Bool("fallback", replyFallbackHTML != "").
+					Msg("DBG reply conversion")
+			}
+			// Beeper Desktop no renderiza la relacion moderna ni el
+			// <mx-reply> del formatted_body: incrustar la cita en el body
+			// como bloque citado para que se vea en cualquier cliente.
+			quotePrefix := ""
+			if m.ReplyBody != "" {
+				quoted := m.ReplyBody
+				if len(quoted) > 300 {
+					quoted = quoted[:300] + "…"
+				}
+				quotePrefix = "> " + strings.ReplaceAll(quoted, "\n", "\n> ") + "\n\n"
+			}
+mediaURL, fileName, msgType := remoteMedia(m)
 			if mediaURL == "" {
 				content := &event.MessageEventContent{
 					MsgType: event.MsgText,
-					Body:    data,
+					Body:    forwardText + quotePrefix + data,
 				}
 				if replyFallbackHTML != "" {
 					content.Format = event.FormatHTML
-					content.FormattedBody = replyFallbackHTML + "<br>" + html.EscapeString(data)
+					content.FormattedBody = forwardHTML + replyFallbackHTML + "<br>" + html.EscapeString(data)
 				}
 				return &bridgev2.ConvertedMessage{
 					ReplyTo: replyTo,
@@ -224,7 +280,9 @@ func (nc *MyNetworkClient) processIncomingMessage(m TodusMessage) {
 
 			body := fileName
 			if data != "" {
-				body = data
+				body = forwardText + quotePrefix + data
+			} else if forwardText != "" {
+				body = forwardText + fileName
 			}
 			content := &event.MessageEventContent{
 				MsgType:  msgType,
@@ -243,7 +301,7 @@ func (nc *MyNetworkClient) processIncomingMessage(m TodusMessage) {
 					capBody = data
 				}
 				content.Format = event.FormatHTML
-				content.FormattedBody = replyFallbackHTML + "<br>" + html.EscapeString(capBody)
+				content.FormattedBody = forwardHTML + replyFallbackHTML + "<br>" + html.EscapeString(capBody)
 			}
 			if m.ImageWidth > 0 {
 				content.Info.Width = m.ImageWidth

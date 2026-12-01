@@ -9,6 +9,7 @@ import (
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 )
@@ -98,14 +99,23 @@ func (nc *MyNetworkClient) handleMatrixMedia(ctx context.Context, msg *bridgev2.
 	if content.URL == "" {
 		return nil, bridgev2.ErrUnsupportedMediaType
 	}
-	data, err := msg.Portal.Bridge.Bot.DownloadMedia(ctx, content.URL, content.File)
+	// Las descargas grandes (p. ej. videos) pueden superar el timeout por
+	// defecto del cliente HTTP del appservice (180s) y cortarse a mitad de
+	// la lectura del cuerpo. Ampliamos el timeout y desacoplamos la descarga
+	// del deadline del manejador de eventos.
+	if mc, ok := msg.Portal.Bridge.Matrix.(*matrix.Connector); ok && mc.AS != nil && mc.AS.HTTPClient != nil {
+		mc.AS.HTTPClient.Timeout = 30 * time.Minute
+	}
+	dlCtx, dlCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Minute)
+	data, err := msg.Portal.Bridge.Bot.DownloadMedia(dlCtx, content.URL, content.File)
+	dlCancel()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", bridgev2.ErrMediaDownloadFailed, err)
 	}
 
 	kind := "file"
 	switch content.MsgType {
-	case event.MsgImage:
+	case event.MsgImage, event.CapMsgSticker:
 		kind = "image"
 	case event.MsgVideo:
 		kind = "video"
@@ -114,11 +124,21 @@ func (nc *MyNetworkClient) handleMatrixMedia(ctx context.Context, msg *bridgev2.
 	case event.MsgFile:
 		kind = "file"
 	}
-	if string(content.MsgType) == string(event.CapMsgVoice) {
+	// GetCapMsgType devuelve CapMsgVoice para m.audio con MSC3245Voice.
+	if content.GetCapMsgType() == event.CapMsgVoice {
 		kind = "voice"
 	}
 
 	fileName := content.GetFileName()
+	if fileName == "" && kind == "voice" {
+		fileName = "nota-de-voz.ogg"
+	}
+
+	// En stickers y notas de voz el body es una descripcion, no un pie real.
+	caption := strings.TrimSpace(content.Body)
+	if kind == "voice" || content.MsgType == event.CapMsgSticker {
+		caption = ""
+	}
 	mime := ""
 	width, height, duration := 0, 0, 0
 	if content.Info != nil {
@@ -142,7 +162,7 @@ func (nc *MyNetworkClient) handleMatrixMedia(ctx context.Context, msg *bridgev2.
 		Data:     base64.StdEncoding.EncodeToString(data),
 		FileName: fileName,
 		MimeType: mime,
-		Caption:  strings.TrimSpace(content.Body),
+		Caption:  caption,
 		Kind:     kind,
 		Width:    width,
 		Height:   height,
@@ -484,6 +504,27 @@ func (nc *MyNetworkClient) GetCapabilities(ctx context.Context, portal *bridgev2
 				Caption:          event.CapLevelFullySupported,
 				MaxCaptionLength: 2000,
 				MaxSize:          200 * 1024 * 1024,
+			},
+			// Stickers: ToDus no tiene tipo sticker, se envian como imagen
+			// (el sidecar convierte WebP/PNG a JPEG).
+			event.CapMsgSticker: {
+				MimeTypes: map[string]event.CapabilitySupportLevel{
+					"image/webp": event.CapLevelFullySupported,
+					"image/png":  event.CapLevelFullySupported,
+					"image/jpeg": event.CapLevelFullySupported,
+					"image/gif":  event.CapLevelPartialSupport,
+				},
+				MaxSize: 10 * 1024 * 1024,
+			},
+			// Notas de voz (m.audio con MSC3245Voice).
+			event.CapMsgVoice: {
+				MimeTypes: map[string]event.CapabilitySupportLevel{
+					"audio/ogg":  event.CapLevelFullySupported,
+					"audio/mp4":  event.CapLevelFullySupported,
+					"audio/mpeg": event.CapLevelFullySupported,
+					"audio/wav":  event.CapLevelPartialSupport,
+				},
+				MaxSize: 25 * 1024 * 1024,
 			},
 		},
 		Formatting: event.FormattingFeatureMap{

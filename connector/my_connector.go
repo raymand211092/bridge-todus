@@ -138,6 +138,15 @@ func (c *MyConnector) Stop(ctx context.Context) error {
 	return nil
 }
 
+// SidecarBaseURL devuelve la URL del sidecar configurada en network.sidecar_url.
+// Si el config no la define, usa la constante por defecto (8765).
+func (c *MyConnector) SidecarBaseURL() string {
+	if c.cfg != nil && c.cfg.SidecarURL != "" {
+		return c.cfg.SidecarURL
+	}
+	return SidecarURL
+}
+
 func (c *MyConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
 	c.log.Info().
 		Str("user_id", string(login.ID)).
@@ -174,7 +183,7 @@ func (c *MyConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLog
 		connector: c,
 		phone:     phone,
 		longToken: token,
-		todus:     NewTodusHTTPClient(SidecarURL, phone, token),
+		todus:     NewTodusHTTPClient(c.SidecarBaseURL(), phone, token),
 	}
 
 	login.Client = client

@@ -494,7 +494,7 @@ func (c *TodusHTTPClient) DownloadMedia(ctx context.Context, url string) ([]byte
 	// "An error occurred while processing an incoming message" en Beeper.
 	// Reintentamos con backoff corto antes de rendirnos.
 	for attempt := 1; attempt <= 3; attempt++ {
-		client := &http.Client{Timeout: 180 * time.Second}
+		client := &http.Client{Timeout: 1800 * time.Second}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/media", bytes.NewReader(raw))
 		if err != nil {
 			return nil, err
@@ -555,7 +555,7 @@ type TodusMediaResponse struct {
 func (c *TodusHTTPClient) SendMedia(ctx context.Context, req TodusMediaRequest) (*TodusMediaResponse, error) {
 	req.Phone = c.phone
 	raw, _ := json.Marshal(req)
-	client := &http.Client{Timeout: 400 * time.Second}
+	client := &http.Client{Timeout: 1800 * time.Second}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/send_media", bytes.NewReader(raw))
 	if err != nil {
 		return nil, err

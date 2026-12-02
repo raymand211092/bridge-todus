@@ -191,6 +191,9 @@ func (nc *MyNetworkClient) pollLoop() {
 			if len(res.Deletions) > 0 {
 				nc.processDeletions(res.Deletions)
 			}
+			if len(res.Typing) > 0 {
+				nc.processTyping(res.Typing)
+			}
 		}
 	}
 }

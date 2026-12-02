@@ -147,6 +147,32 @@ func (c *TodusHTTPClient) SendReadReceipt(ctx context.Context, to, msgID string)
 	return nil
 }
 
+// SendTyping envía el estado de escritura (escribiendo) a un contacto/grupo de ToDus.
+// typingType puede ser "text" o "voice" (para notas de voz).
+func (c *TodusHTTPClient) SendTyping(ctx context.Context, to string, isTyping bool, typingType string) error {
+	payload := map[string]interface{}{
+		"phone":      c.phone,
+		"to":         to,
+		"is_typing":  isTyping,
+		"typing_type": typingType,
+	}
+	raw, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/send_typing", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("send_typing: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("send_typing: HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
 // Resync pide al sidecar que reconecte la sesión XMPP de este teléfono.
 // Al reconectar y anunciar presencia, el servidor de ToDus reentrega la
 // cola offline (<todus_offline>): mensajes recibidos mientras el puente
@@ -188,11 +214,20 @@ type TodusDeletion struct {
 	TS      float64 `json:"ts"`       // Timestamp de la eliminación
 }
 
-// TodusPollResult contiene los mensajes, acuses y eliminaciones pendientes del sidecar.
+// TodusPollResult contiene los mensajes, acuses, eliminaciones y estados de escritura.
 type TodusPollResult struct {
 	Messages  []TodusMessage
 	Receipts  []TodusReceipt
 	Deletions []TodusDeletion
+	Typing    []TodusTyping
+}
+
+// TodusTyping representa un evento de escritura desde ToDus.
+type TodusTyping struct {
+	From     string `json:"from"`
+	To       string `json:"to"`
+	IsTyping bool   `json:"is_typing"`
+	Type     string `json:"type"` // "text" o "voice"
 }
 
 // Poll devuelve los mensajes y acuses pendientes del inbox y los vacía en el sidecar.
@@ -216,11 +251,17 @@ func (c *TodusHTTPClient) Poll(ctx context.Context) (*TodusPollResult, error) {
 		Messages  []TodusMessage  `json:"messages"`
 		Receipts  []TodusReceipt  `json:"receipts"`
 		Deletions []TodusDeletion `json:"deletions"`
+		Typing    []TodusTyping   `json:"typing"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
-	return &TodusPollResult{Messages: out.Messages, Receipts: out.Receipts, Deletions: out.Deletions}, nil
+	return &TodusPollResult{
+		Messages:  out.Messages,
+		Receipts:  out.Receipts,
+		Deletions: out.Deletions,
+		Typing:    out.Typing,
+	}, nil
 }
 
 // Health comprueba que el sidecar responde.
@@ -696,6 +737,66 @@ func (c *TodusHTTPClient) DeleteGroupMessage(ctx context.Context, groupID, msgID
 	}
 	if out.Status != "ok" {
 		return fmt.Errorf("delete_group_message: status no es ok")
+	}
+	return nil
+}
+
+// EditMessage envía una solicitud de edición a ToDus para un mensaje DM.
+func (c *TodusHTTPClient) EditMessage(ctx context.Context, to, msgID string, newBody string) error {
+	payload := map[string]string{"phone": c.phone, "to": to, "msg_id": msgID, "body": newBody}
+	raw, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/edit_message", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("edit_message: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("edit_message: HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	var out struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return err
+	}
+	if out.Status != "ok" {
+		return fmt.Errorf("edit_message: status no es ok")
+	}
+	return nil
+}
+
+// EditGroupMessage envía una solicitud de edición a ToDus para un mensaje de grupo.
+func (c *TodusHTTPClient) EditGroupMessage(ctx context.Context, groupID, msgID string, newBody string) error {
+	payload := map[string]string{"phone": c.phone, "group_id": groupID, "msg_id": msgID, "body": newBody}
+	raw, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/edit_group_message", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("edit_group_message: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("edit_group_message: HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	var out struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return err
+	}
+	if out.Status != "ok" {
+		return fmt.Errorf("edit_group_message: status no es ok")
 	}
 	return nil
 }

@@ -2,10 +2,12 @@ package connector
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/matrix"
@@ -260,6 +262,96 @@ func (nc *MyNetworkClient) processDeletions(deles []TodusDeletion) {
 	}
 }
 
+// HandleMatrixTyping maneja los eventos de escritura (m.typing) desde Matrix
+// y los reenvía a ToDus.
+func (nc *MyNetworkClient) HandleMatrixTyping(ctx context.Context, msg *bridgev2.MatrixTyping) error {
+	if msg == nil || msg.Portal == nil {
+		return nil
+	}
+
+	// Solo procesar DMs y grupos, no canales (canales son solo lectura)
+	remoteID := string(msg.Portal.ID)
+	if strings.HasPrefix(remoteID, "channel:") {
+		return nil
+	}
+
+	// Extraer el teléfono/ID remoto del portal
+	remote := strings.TrimPrefix(remoteID, "group:")
+	remote = strings.TrimPrefix(remote, "dm:")
+
+	// Si no es un DM o grupo válido, ignorar
+	// msg.Portal.ID es networkid.PortalID, convertimos a string para comparar
+	remoteIDstr := string(msg.Portal.ID)
+	if remote == "" || remote != remoteIDstr {
+		return nil
+	}
+
+	// Enviar estado de escritura a ToDus
+	typingType := "text"
+	// msg.Type es bridgev2.TypingType (int), TypingTypeText es el único constante nombrada
+	// Asumimos voz si el tipo es diferente a texto
+	if msg.Type != bridgev2.TypingTypeText {
+		typingType = "voice"
+	}
+
+	if err := nc.todus.SendTyping(ctx, remote, msg.IsTyping, typingType); err != nil {
+		nc.log.Warn().Err(err).
+			Str("remote", remote).
+			Bool("is_typing", msg.IsTyping).
+			Str("typing_type", typingType).
+			Msg("no se pudo enviar estado de escritura a ToDus")
+	} else {
+		nc.log.Debug().
+			Str("remote", remote).
+			Bool("is_typing", msg.IsTyping).
+			Str("typing_type", typingType).
+			Msg("estado de escritura enviado a ToDus")
+	}
+	return nil
+}
+
+// HandleMatrixEdit edita un mensaje previamente enviado a ToDus cuando el usuario
+// lo edita en Matrix. Busca el mensaje original en la base de datos y reenvía el
+// cuerpo actualizado al sidecar para que actualice el mensaje en ToDus.
+func (nc *MyNetworkClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.MatrixEdit) error {
+	if msg == nil || msg.EditTarget == nil || nc.todus == nil {
+		return nil
+	}
+	todusID := strings.TrimPrefix(string(msg.EditTarget.ID), "todus-")
+	if todusID == "" {
+		return fmt.Errorf("no se pudo extraer el ID de ToDus del mensaje %s", msg.EditTarget.ID)
+	}
+	portalID := string(msg.Portal.ID)
+	isGroup := strings.HasPrefix(portalID, groupPortalPrefix)
+	isChannel := strings.HasPrefix(portalID, channelPortalPrefix)
+
+	nc.log.Info().
+		Str("todus_msg_id", todusID).
+		Str("portal", portalID).
+		Bool("group", isGroup).
+		Msg("edición desde Matrix, reenviando a ToDus")
+
+	var err error
+	newBody := msg.Content.Body
+	switch {
+	case isGroup:
+		groupID := strings.TrimPrefix(portalID, groupPortalPrefix)
+		err = nc.todus.EditGroupMessage(ctx, groupID, todusID, newBody)
+	case isChannel:
+		// Los canales no soportan edición individual por ahora.
+		nc.log.Warn().Str("channel_id", todusID).Msg("edición en canal: no soportado")
+		return nil
+	default:
+		err = nc.todus.EditMessage(ctx, portalID, todusID, newBody)
+	}
+	if err != nil {
+		nc.log.Warn().Err(err).Str("todus_msg_id", todusID).Msg("falló la edición en ToDus")
+		return fmt.Errorf("edit to todus: %w", err)
+	}
+	nc.log.Info().Str("todus_msg_id", todusID).Msg("mensaje editado en ToDus")
+	return nil
+}
+
 // HandleMatrixReadReceipt reenvía a ToDus las lecturas reales del usuario de
 // Beeper en salas DM. Semántica ToDus: marcar como leído = <dd> (elemento
 // invertido). Se ignoran las lecturas implícitas y las de mensajes propios
@@ -315,4 +407,58 @@ func (nc *MyNetworkClient) HandleMatrixReadReceipt(ctx context.Context, msg *bri
 			Msg("lectura reenviada a ToDus (dd)")
 	}
 	return nil
+}
+
+// processTyping procesa los eventos de escritura que llegan desde ToDus.
+func (nc *MyNetworkClient) processTyping(typings []TodusTyping) {
+	ctx := context.Background()
+	for _, t := range typings {
+		if t.From == "" {
+			continue
+		}
+		// Determinar el portal (DM o grupo)
+		var portalKey networkid.PortalKey
+		if t.To != "" && strings.HasPrefix(t.To, "g-") {
+			portalKey = networkid.PortalKey{ID: networkid.PortalID("group:" + strings.TrimPrefix(t.To, "g-"))}
+		} else {
+			portalKey = networkid.PortalKey{ID: networkid.PortalID(normalizePhone(t.From)), Receiver: nc.login.ID}
+		}
+
+		portal, err := nc.bridge.GetPortalByKey(ctx, portalKey)
+		if err != nil || portal == nil {
+			continue
+		}
+
+		// Evento de escritura para Matrix
+		typingType := bridgev2.TypingTypeText
+		if t.Type == "voice" {
+			typingType = bridgev2.TypingType(1)
+		}
+
+		senderID := networkid.UserID(normalizePhone(t.From))
+
+		// Timeout > 0 significa "escribiendo", 0 o negativo significa "dejó de escribir"
+		var timeout time.Duration
+		if t.IsTyping {
+			timeout = 30 * time.Second // Duración típica del estado "escribiendo"
+		} else {
+			timeout = 0
+		}
+
+		nc.bridge.QueueRemoteEvent(nc.login, &simplevent.Typing{
+			EventMeta: simplevent.EventMeta{
+				Type:       bridgev2.RemoteEventTyping,
+				LogContext: func(c zerolog.Context) zerolog.Context { return c },
+				PortalKey:  portalKey,
+				Sender: bridgev2.EventSender{
+					IsFromMe:    t.From == nc.phone,
+					SenderLogin: networkid.UserLoginID(t.From),
+					Sender:      senderID,
+				},
+				Timestamp: time.Now(),
+			},
+			Timeout: timeout,
+			Type:    typingType,
+		})
+	}
 }

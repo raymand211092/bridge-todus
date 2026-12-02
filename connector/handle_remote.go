@@ -11,6 +11,22 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
+)
+
+// TypingState representa el estado de escritura de un usuario.
+type TypingState struct {
+	UserID    string
+	Phone     string
+	IsTyping  bool
+	TypingType string
+	ExpiresAt time.Time
+}
+
+// typingStates guarda el estado de escritura por portal/usuario para evitar spam.
+var (
+	typingStatesMu sync.Mutex
+	typingStates   = map[string]*TypingState{}
 )
 
 // isTransientMediaError devuelve true si el error de descarga/subida de media

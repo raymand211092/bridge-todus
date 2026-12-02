@@ -10,6 +10,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
@@ -204,6 +205,58 @@ func (nc *MyNetworkClient) processReceipt(ctx context.Context, r TodusReceipt) {
 				}
 			}
 		}
+	}
+}
+
+// processDeletions convierte las eliminaciones de ToDus en eventos Matrix.
+// Para cada eliminación, busca el mensaje por su ID "todus-<id>" en la base
+// de datos y encola un MessageRemove referenciando el evento Matrix original.
+func (nc *MyNetworkClient) processDeletions(deles []TodusDeletion) {
+	if nc.bridge == nil || nc.login == nil || len(deles) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	for _, d := range deles {
+		msgID := strings.TrimSpace(d.ID)
+		if msgID == "" {
+			continue
+		}
+		target := networkid.MessageID("todus-" + msgID)
+		parts, err := nc.bridge.DB.Message.GetAllPartsByID(ctx, nc.login.ID, target)
+		if err != nil {
+			nc.log.Warn().Err(err).Str("todus_msg_id", msgID).Msg("deletion: no se pudo buscar el mensaje")
+			continue
+		}
+		if len(parts) == 0 {
+			nc.log.Debug().Str("todus_msg_id", msgID).Msg("deletion: mensaje aún no está en la BD")
+			continue
+		}
+		part := parts[0]
+		portal, err := nc.bridge.GetPortalByKey(ctx, part.Room)
+		if err != nil || portal == nil || portal.MXID == "" {
+			nc.log.Warn().Err(err).Str("portal", string(part.Room.ID)).Msg("deletion: portal no encontrado")
+			continue
+		}
+		senderPhone := normalizePhone(string(part.SenderID))
+		isFromMe := senderPhone == normalizePhone(nc.phone)
+		nc.log.Info().
+			Str("todus_msg_id", msgID).
+			Str("portal", string(part.Room.ID)).
+			Str("sender", senderPhone).
+			Bool("from_me", isFromMe).
+			Msg("deletion: encolando MessageRemove")
+		nc.bridge.QueueRemoteEvent(nc.login, &simplevent.MessageRemove{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventMessageRemove,
+				PortalKey: networkid.PortalKey{ID: part.Room.ID, Receiver: nc.login.ID},
+				Sender: bridgev2.EventSender{
+					Sender:   networkid.UserID(senderPhone),
+					IsFromMe: isFromMe,
+				},
+			},
+			TargetMessage: target,
+		})
 	}
 }
 

@@ -170,6 +170,9 @@ func fetchAvatar(ctx context.Context, url string) ([]byte, error) {
 
 // avatarForURL construye un Avatar de bridgev2 que descarga la imagen de
 // ToDus cuando el puente la necesita (el bridge la sube a MXC y la cachea).
+// Los errores transitorios (503 del S3, connection reset) se convierten en
+// nil sin error para que el framework no los registre como ERR — el puente
+// sigue funcionando, solo omite el avatar hasta que el servidor recupere.
 func avatarForURL(rawURL string) *bridgev2.Avatar {
 	url := strings.TrimSpace(rawURL)
 	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
@@ -177,6 +180,14 @@ func avatarForURL(rawURL string) *bridgev2.Avatar {
 	}
 	return &bridgev2.Avatar{
 		ID:  networkid.AvatarID(url),
-		Get: func(ctx context.Context) ([]byte, error) { return fetchAvatar(ctx, url) },
+		Get: func(ctx context.Context) ([]byte, error) {
+			data, err := fetchAvatar(ctx, url)
+			if err != nil && isTransientMediaError(err) {
+				// Silencioso: el framework no logueará nada y reintentará
+				// la próxima vez que necesite el avatar.
+				return nil, nil
+			}
+			return data, err
+		},
 	}
 }

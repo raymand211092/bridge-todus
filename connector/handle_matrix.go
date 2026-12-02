@@ -7,9 +7,10 @@ import (
 	"strings"
 	"time"
 
+	"go.mau.fi/util/jsontime"
+	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
-	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 )
@@ -93,29 +94,24 @@ func (nc *MyNetworkClient) HandleMatrixMessage(ctx context.Context, msg *bridgev
 }
 
 // GetUserInfo devuelve la info del ghost para un teléfono o JID de ToDus.
-// El nombre y el avatar se toman de profiles.json (bots/contactos configurados)
-// y, si no están ahí, de las tarjetas <contact> aprendidas por el sidecar.
+// Nombre y avatar siempre se resuelven desde el servidor (todus:users:getinfo).
+// Solo is_bot se lee de profiles.json cuando existe.
 func (nc *MyNetworkClient) handleMatrixMedia(ctx context.Context, msg *bridgev2.MatrixMessage, content *event.MessageEventContent) (*bridgev2.MatrixMessageResponse, error) {
 	if content.URL == "" {
 		return nil, bridgev2.ErrUnsupportedMediaType
 	}
-	// Las descargas grandes (p. ej. videos) pueden superar el timeout por
-	// defecto del cliente HTTP del appservice (180s) y cortarse a mitad de
-	// la lectura del cuerpo. Ampliamos el timeout y desacoplamos la descarga
-	// del deadline del manejador de eventos.
-	if mc, ok := msg.Portal.Bridge.Matrix.(*matrix.Connector); ok && mc.AS != nil && mc.AS.HTTPClient != nil {
-		mc.AS.HTTPClient.Timeout = 30 * time.Minute
-	}
-	dlCtx, dlCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Minute)
-	data, err := msg.Portal.Bridge.Bot.DownloadMedia(dlCtx, content.URL, content.File)
-	dlCancel()
+	data, err := msg.Portal.Bridge.Bot.DownloadMedia(ctx, content.URL, content.File)
 	if err != nil {
+		if isTransientMediaError(err) {
+			nc.log.Warn().Err(err).Str("url", string(content.URL)).Msg("Media download failed (transient), will retry")
+			return nil, bridgev2.WrapErrorInStatus(err).WithSendNotice(false)
+		}
 		return nil, fmt.Errorf("%w: %w", bridgev2.ErrMediaDownloadFailed, err)
 	}
 
 	kind := "file"
 	switch content.MsgType {
-	case event.MsgImage, event.CapMsgSticker:
+	case event.MsgImage:
 		kind = "image"
 	case event.MsgVideo:
 		kind = "video"
@@ -124,21 +120,11 @@ func (nc *MyNetworkClient) handleMatrixMedia(ctx context.Context, msg *bridgev2.
 	case event.MsgFile:
 		kind = "file"
 	}
-	// GetCapMsgType devuelve CapMsgVoice para m.audio con MSC3245Voice.
-	if content.GetCapMsgType() == event.CapMsgVoice {
+	if content.MSC3245Voice != nil {
 		kind = "voice"
 	}
 
 	fileName := content.GetFileName()
-	if fileName == "" && kind == "voice" {
-		fileName = "nota-de-voz.ogg"
-	}
-
-	// En stickers y notas de voz el body es una descripcion, no un pie real.
-	caption := strings.TrimSpace(content.Body)
-	if kind == "voice" || content.MsgType == event.CapMsgSticker {
-		caption = ""
-	}
 	mime := ""
 	width, height, duration := 0, 0, 0
 	if content.Info != nil {
@@ -157,12 +143,37 @@ func (nc *MyNetworkClient) handleMatrixMedia(ctx context.Context, msg *bridgev2.
 		return nil, bridgev2.ErrUnsupportedMessageType
 	}
 
+	if content.MsgType == event.CapMsgSticker {
+		// Sticker entrante desde Matrix: reenviar con el ID del sticker
+		// original (fi.mau.bridged_sticker.id). Si no hay source, rechazar.
+		if content.Info != nil && content.Info.BridgedSticker != nil && content.Info.BridgedSticker.ID != "" {
+			stickerReq := TodusStickerRequest{
+				To:          to,
+				StickerID:   content.Info.BridgedSticker.ID,
+				StickerName: content.Body,
+				IsGroup:     isGroup,
+			}
+			resp, err := nc.todus.SendSticker(ctx, stickerReq)
+			if err != nil {
+				return nil, fmt.Errorf("send sticker to todus: %w", err)
+			}
+			nc.log.Info().Str("todus_msg_id", resp.MsgID).Str("sticker_id", content.Info.BridgedSticker.ID).
+				Str("to", to).Bool("acked", resp.Acked).Msg("Sticker enviado a ToDus")
+			return &bridgev2.MatrixMessageResponse{
+				DB: &database.Message{
+					ID: networkid.MessageID(fmt.Sprintf("todus-%s", resp.MsgID)),
+				},
+			}, nil
+		}
+		return nil, bridgev2.ErrUnsupportedMediaType
+	}
+
 	req := TodusMediaRequest{
 		To:       to,
 		Data:     base64.StdEncoding.EncodeToString(data),
 		FileName: fileName,
 		MimeType: mime,
-		Caption:  caption,
+		Caption:  strings.TrimSpace(content.Body),
 		Kind:     kind,
 		Width:    width,
 		Height:   height,
@@ -188,36 +199,27 @@ func (nc *MyNetworkClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghos
 	var avatar *bridgev2.Avatar
 	var isBot *bool
 
-	profile, configured := lookupProfile(phone)
-	if configured {
-		if profile.Name != "" {
-			name = profile.Name
-		}
-		avatar = avatarForURL(profile.AvatarURL)
-		if profile.IsBot {
-			bot := true
-			isBot = &bot
-		}
+	// Solo leemos is_bot de profiles.json; nombre y avatar siempre vienen del servidor.
+	profile, _ := lookupProfile(phone)
+	if profile.IsBot {
+		bot := true
+		isBot = &bot
 	}
 
-	if !configured || name == phone {
-		guCtx, guCancel := context.WithTimeout(context.Background(), 60*time.Second)
-		contacts, err := nc.todus.Contacts(guCtx, []string{phone})
-		guCancel()
-		if err == nil {
-			for _, contact := range contacts {
-				if contact.Name != "" {
-					name = contact.Name
-					break
-				}
+	guCtx, guCancel := context.WithTimeout(context.Background(), 60*time.Second)
+	contacts, err := nc.todus.Contacts(guCtx, []string{phone})
+	guCancel()
+	if err == nil {
+		for _, contact := range contacts {
+			if contact.Name != "" {
+				name = contact.Name
+				break
 			}
-			if avatar == nil {
-				for _, contact := range contacts {
-					if contact.AvatarURL != "" {
-						avatar = avatarForURL(contact.AvatarURL)
-						break
-					}
-				}
+		}
+		for _, contact := range contacts {
+			if contact.AvatarURL != "" {
+				avatar = avatarForURL(contact.AvatarURL)
+				break
 			}
 		}
 	}
@@ -276,53 +278,10 @@ func (nc *MyNetworkClient) GetChatInfo(ctx context.Context, portal *bridgev2.Por
 			nc.log.Warn().Err(err).Str("group_id", groupID).Msg("GetChatInfo: no se pudo obtener info del grupo")
 		}
 
-		if configured, ok := lookupProfile(portalID); ok {
-			if configured.Name != "" {
-				name = configured.Name
-			}
-			if avatar == nil {
-				avatar = avatarForURL(configured.AvatarURL)
-			}
-		}
-
-		// Los miembros se cargan SIEMPRE, aunque la sala ya tenga nombre:
-		// antes solo se hacía cuando !NameSet y los portales creados por
-		// AutoLoadRemotes se quedaban sin perfiles/miembros en Beeper.
-		// Contexto propio: el ctx del evento suele estar agotado cuando el
-		// resync llega tarde y las llamadas se saldarian sin nombres.
-		gmCtx, gmCancel := context.WithTimeout(context.Background(), 60*time.Second)
-		gm, err := nc.todus.GroupMembers(gmCtx, groupID)
-		gmCancel()
-		if err == nil {
-			seen := map[string]bool{}
-			for _, member := range gm {
-				phone := normalizePhone(member.Phone)
-				if phone == "" || !isPhoneNumber(phone) || phone == normalizePhone(nc.phone) || seen[phone] {
-					continue
-				}
-				seen[phone] = true
-				cm := bridgev2.ChatMember{
-					EventSender: bridgev2.EventSender{
-						Sender: networkid.UserID(phone),
-					},
-					Membership: event.MembershipJoin,
-				}
-				// El nombre viene del sidecar (roster + getinfo); sin esto
-				// los ghosts de los grupos quedan con el telefono como nombre.
-				if member.Name != "" && member.Name != phone {
-					memberName := nc.connector.renderDisplayname(DisplaynameData{
-						Phone:    phone,
-						UserID:   phone,
-						Name:     member.Name,
-						FullName: member.Name,
-					})
-					cm.UserInfo = &bridgev2.UserInfo{Name: &memberName}
-				}
-				members = append(members, cm)
-			}
-		} else if err != nil {
-			nc.log.Warn().Err(err).Str("group_id", groupID).Msg("GetChatInfo: no se pudieron cargar miembros")
-		}
+		// Ya no cargamos todos los miembros de golpe con GroupMembers().
+		// Los miembros se van añadiendo dinámicamente a medida que escriban
+		// o interactúen en el chat (vía handle_remote al recibir mensajes).
+		// Solo dejamos al usuario conectado en members para que la sala abra bien.
 
 		roomType := database.RoomTypeGroupDM
 		return &bridgev2.ChatInfo{
@@ -342,6 +301,10 @@ func (nc *MyNetworkClient) GetChatInfo(ctx context.Context, portal *bridgev2.Por
 		topic := "Canal de ToDus"
 		var avatar *bridgev2.Avatar
 		roomType := database.RoomTypeGroupDM
+
+		// Intentar info del servidor; si falla o no tiene nombre, usar el
+		// perfil (profiles.json). Nota: lookupProfile usa el ID sin prefijo
+		// "channel:", igual que los grupos y los DMs.
 		if info, err := nc.todus.ChannelInfo(ctx, channelID, ""); err == nil && info != nil {
 			if info.Name != "" {
 				name = info.Name
@@ -354,12 +317,13 @@ func (nc *MyNetworkClient) GetChatInfo(ctx context.Context, portal *bridgev2.Por
 				avatar = avatarForURL(info.PictureThumbnail)
 			}
 		}
-		if configured, ok := lookupProfile(portalID); ok {
-			if configured.Name != "" {
-				name = configured.Name
-			}
-			if avatar == nil {
-				avatar = avatarForURL(configured.AvatarURL)
+		// Fallback desde profiles.json (solo nombre/avatar, nunca is_bot para canales).
+		if name == fmt.Sprintf("Canal ToDus: %s", channelID) || name == "" {
+			if profile, ok := lookupProfile(channelID); ok && profile.Name != "" {
+				name = profile.Name
+				if profile.AvatarURL != "" && avatar == nil {
+					avatar = avatarForURL(profile.AvatarURL)
+				}
 			}
 		}
 		return &bridgev2.ChatInfo{
@@ -383,22 +347,14 @@ func (nc *MyNetworkClient) GetChatInfo(ctx context.Context, portal *bridgev2.Por
 	var avatar *bridgev2.Avatar
 	var isBot *bool
 
-	profile, configured := lookupProfile(otherPhone)
-	if configured {
-		if profile.Name != "" {
-			name = profile.Name
-			topic = profile.Name
-		}
-		avatar = avatarForURL(profile.AvatarURL)
-		if profile.IsBot {
-			bot := true
-			isBot = &bot
-		}
+	// Solo leemos is_bot de profiles.json; nombre y avatar siempre del servidor.
+	profile, _ := lookupProfile(otherPhone)
+	if profile.IsBot {
+		bot := true
+		isBot = &bot
 	}
 
-	// El sidecar aprende nombres de las tarjetas <contact> que aparecen en
-	// los mensajes; es la única fuente automática de nombres de DM.
-	// Contexto propio: ver GroupMembers mas arriba.
+	// Nombres y avatares se obtienen del servidor (todus:users:getinfo).
 	cCtx, cCancel := context.WithTimeout(context.Background(), 60*time.Second)
 	contacts, err := nc.todus.Contacts(cCtx, []string{otherPhone})
 	cCancel()
@@ -410,12 +366,10 @@ func (nc *MyNetworkClient) GetChatInfo(ctx context.Context, portal *bridgev2.Por
 				break
 			}
 		}
-		if avatar == nil {
-			for _, contact := range contacts {
-				if contact.AvatarURL != "" {
-					avatar = avatarForURL(contact.AvatarURL)
-					break
-				}
+		for _, contact := range contacts {
+			if contact.AvatarURL != "" {
+				avatar = avatarForURL(contact.AvatarURL)
+				break
 			}
 		}
 	}
@@ -479,6 +433,15 @@ func (nc *MyNetworkClient) GetCapabilities(ctx context.Context, portal *bridgev2
 				MaxCaptionLength: 2000,
 				MaxSize:          50 * 1024 * 1024,
 			},
+			event.CapMsgSticker: {
+				MimeTypes: map[string]event.CapabilitySupportLevel{
+					"image/png":  event.CapLevelFullySupported,
+					"image/jpeg": event.CapLevelFullySupported,
+					"image/gif":  event.CapLevelFullySupported,
+					"image/webp": event.CapLevelPartialSupport,
+				},
+				MaxSize: 10 * 1024 * 1024,
+			},
 			event.MsgVideo: {
 				MimeTypes: map[string]event.CapabilitySupportLevel{
 					"video/mp4":       event.CapLevelFullySupported,
@@ -499,32 +462,18 @@ func (nc *MyNetworkClient) GetCapabilities(ctx context.Context, portal *bridgev2
 				MaxCaptionLength: 2000,
 				MaxSize:          50 * 1024 * 1024,
 			},
+			event.CapMsgVoice: {
+				MimeTypes: map[string]event.CapabilitySupportLevel{
+					"audio/ogg": event.CapLevelFullySupported,
+				},
+				MaxDuration:    ptr.Ptr(jsontime.S(120 * time.Second)),
+				MaxSize:        20 * 1024 * 1024,
+			},
 			event.MsgFile: {
 				MimeTypes:        map[string]event.CapabilitySupportLevel{"*/*": event.CapLevelFullySupported},
 				Caption:          event.CapLevelFullySupported,
 				MaxCaptionLength: 2000,
 				MaxSize:          200 * 1024 * 1024,
-			},
-			// Stickers: ToDus no tiene tipo sticker, se envian como imagen
-			// (el sidecar convierte WebP/PNG a JPEG).
-			event.CapMsgSticker: {
-				MimeTypes: map[string]event.CapabilitySupportLevel{
-					"image/webp": event.CapLevelFullySupported,
-					"image/png":  event.CapLevelFullySupported,
-					"image/jpeg": event.CapLevelFullySupported,
-					"image/gif":  event.CapLevelPartialSupport,
-				},
-				MaxSize: 10 * 1024 * 1024,
-			},
-			// Notas de voz (m.audio con MSC3245Voice).
-			event.CapMsgVoice: {
-				MimeTypes: map[string]event.CapabilitySupportLevel{
-					"audio/ogg":  event.CapLevelFullySupported,
-					"audio/mp4":  event.CapLevelFullySupported,
-					"audio/mpeg": event.CapLevelFullySupported,
-					"audio/wav":  event.CapLevelPartialSupport,
-				},
-				MaxSize: 25 * 1024 * 1024,
 			},
 		},
 		Formatting: event.FormattingFeatureMap{

@@ -57,6 +57,13 @@ type TodusMessage struct {
 	VoiceURL       string `json:"voice_url"`
 	VoiceDuration  int    `json:"voice_duration"`
 	GifURL         string `json:"gif_url"`
+
+	// Sticker: cuando el mensaje contiene un <sticker> del protocolo ToDus.
+	// Los campos vienen directamente de los atributos i/n/f/h de la stanza.
+	StickerID    string `json:"sticker_id"`
+	StickerName  string `json:"sticker_name"`
+	StickerPack  string `json:"sticker_pack"`
+	StickerHash  string `json:"sticker_hash"`
 }
 
 // TodusPublication es una publicacion (pub) de un canal recuperada con
@@ -173,10 +180,19 @@ type TodusReceipt struct {
 	TS      float64 `json:"ts"`
 }
 
-// TodusPollResult contiene los mensajes y acuses pendientes del sidecar.
+// TodusDeletion representa un mensaje eliminado reportado por el sidecar.
+type TodusDeletion struct {
+	ID      string  `json:"id"`       // ID original del mensaje ToDus
+	From    string  `json:"from"`     // Teléfono de quien inició la eliminación
+	GroupID string  `json:"group_id"` // ID del grupo si aplica
+	TS      float64 `json:"ts"`       // Timestamp de la eliminación
+}
+
+// TodusPollResult contiene los mensajes, acuses y eliminaciones pendientes del sidecar.
 type TodusPollResult struct {
-	Messages []TodusMessage
-	Receipts []TodusReceipt
+	Messages  []TodusMessage
+	Receipts  []TodusReceipt
+	Deletions []TodusDeletion
 }
 
 // Poll devuelve los mensajes y acuses pendientes del inbox y los vacía en el sidecar.
@@ -197,13 +213,14 @@ func (c *TodusHTTPClient) Poll(ctx context.Context) (*TodusPollResult, error) {
 		return nil, fmt.Errorf("poll: HTTP %d", resp.StatusCode)
 	}
 	var out struct {
-		Messages []TodusMessage `json:"messages"`
-		Receipts []TodusReceipt `json:"receipts"`
+		Messages  []TodusMessage  `json:"messages"`
+		Receipts  []TodusReceipt  `json:"receipts"`
+		Deletions []TodusDeletion `json:"deletions"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
-	return &TodusPollResult{Messages: out.Messages, Receipts: out.Receipts}, nil
+	return &TodusPollResult{Messages: out.Messages, Receipts: out.Receipts, Deletions: out.Deletions}, nil
 }
 
 // Health comprueba que el sidecar responde.
@@ -344,6 +361,8 @@ type TodusGroupMember struct {
 	Role  string `json:"role"`
 	// Nombre resuelto por el sidecar (roster + todus:users:getinfo).
 	Name string `json:"name,omitempty"`
+	// Avatar resuelto por el sidecar (requiere TODUS_PROFILE_AVATARS=1).
+	AvatarURL string `json:"avatar_url,omitempty"`
 }
 
 // GroupInfo devuelve nombre, asunto y número de miembros de un grupo.
@@ -494,7 +513,7 @@ func (c *TodusHTTPClient) DownloadMedia(ctx context.Context, url string) ([]byte
 	// "An error occurred while processing an incoming message" en Beeper.
 	// Reintentamos con backoff corto antes de rendirnos.
 	for attempt := 1; attempt <= 3; attempt++ {
-		client := &http.Client{Timeout: 1800 * time.Second}
+		client := &http.Client{Timeout: 180 * time.Second}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/media", bytes.NewReader(raw))
 		if err != nil {
 			return nil, err
@@ -555,7 +574,7 @@ type TodusMediaResponse struct {
 func (c *TodusHTTPClient) SendMedia(ctx context.Context, req TodusMediaRequest) (*TodusMediaResponse, error) {
 	req.Phone = c.phone
 	raw, _ := json.Marshal(req)
-	client := &http.Client{Timeout: 1800 * time.Second}
+	client := &http.Client{Timeout: 400 * time.Second}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/send_media", bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
@@ -575,4 +594,108 @@ func (c *TodusHTTPClient) SendMedia(ctx context.Context, req TodusMediaRequest) 
 		return nil, fmt.Errorf("send_media decode: %w", err)
 	}
 	return &out, nil
+}
+
+// TodusStickerRequest es el payload para POST /send_sticker del sidecar.
+type TodusStickerRequest struct {
+	Phone      string `json:"phone"`
+	To         string `json:"to"`
+	StickerID  string `json:"sticker_id"`
+	StickerName string `json:"sticker_name"`
+	StickerPack string `json:"sticker_pack"`
+	StickerHash string `json:"sticker_hash"`
+	IsGroup    bool   `json:"is_group"`
+}
+
+// TodusStickerResponse es la respuesta de POST /send_sticker.
+type TodusStickerResponse struct {
+	Status string `json:"status"`
+	MsgID  string `json:"msg_id"`
+	Acked  bool   `json:"acked"`
+}
+
+// SendSticker envía un sticker a ToDus (DM o grupo) a través del sidecar.
+func (c *TodusHTTPClient) SendSticker(ctx context.Context, req TodusStickerRequest) (*TodusStickerResponse, error) {
+	req.Phone = c.phone
+	raw, _ := json.Marshal(req)
+	client := &http.Client{Timeout: 30 * time.Second}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/send_sticker", bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("send_sticker: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("send_sticker: HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	var out TodusStickerResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("send_sticker decode: %w", err)
+	}
+	return &out, nil
+}
+
+// DeleteMessage envía una solicitud de eliminación a ToDus para un mensaje DM.
+func (c *TodusHTTPClient) DeleteMessage(ctx context.Context, to, msgID string) error {
+	payload := map[string]string{"phone": c.phone, "to": to, "msg_id": msgID}
+	raw, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/delete_message", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("delete_message: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("delete_message: HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	var out struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return err
+	}
+	if out.Status != "ok" {
+		return fmt.Errorf("delete_message: status no es ok")
+	}
+	return nil
+}
+
+// DeleteGroupMessage envía una solicitud de eliminación a ToDus para un mensaje de grupo.
+func (c *TodusHTTPClient) DeleteGroupMessage(ctx context.Context, groupID, msgID string) error {
+	payload := map[string]string{"phone": c.phone, "group_id": groupID, "msg_id": msgID}
+	raw, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/delete_group_message", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("delete_group_message: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("delete_group_message: HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	var out struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return err
+	}
+	if out.Status != "ok" {
+		return fmt.Errorf("delete_group_message: status no es ok")
+	}
+	return nil
 }

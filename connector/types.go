@@ -8,8 +8,8 @@ import (
 )
 
 // SidecarURL es la URL base del sidecar Python (ToDus).
-// Cámbiala si el sidecar escucha en otro host/puerto.
-const SidecarURL = "http://127.0.0.1:8765"
+// Se sobrescribe desde la configuración al iniciar el bridge.
+var SidecarURL = "http://127.0.0.1:8765"
 
 // LoginMetadata stores additional remote-auth/session data in the bridge database.
 type LoginMetadata struct {

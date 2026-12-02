@@ -188,6 +188,9 @@ func (nc *MyNetworkClient) pollLoop() {
 			if len(res.Receipts) > 0 {
 				nc.processReceipts(res.Receipts)
 			}
+			if len(res.Deletions) > 0 {
+				nc.processDeletions(res.Deletions)
+			}
 		}
 	}
 }

@@ -34,6 +34,11 @@ func (c *MyConnector) Init(br *bridgev2.Bridge) {
 	c.log = c.bridge.Log
 	c.log.Info().Msg("MyConnector Init called")
 	c.registerCommands()
+	// Actualizar SidecarURL desde la config cargada por bridgev2
+	if c.cfg != nil {
+		SidecarURL = c.cfg.SidecarURL
+		c.log.Info().Str("sidecar_url", SidecarURL).Msg("SidecarURL loaded from config")
+	}
 }
 
 func (c *MyConnector) GetName() bridgev2.BridgeName {
@@ -138,15 +143,6 @@ func (c *MyConnector) Stop(ctx context.Context) error {
 	return nil
 }
 
-// SidecarBaseURL devuelve la URL del sidecar configurada en network.sidecar_url.
-// Si el config no la define, usa la constante por defecto (8765).
-func (c *MyConnector) SidecarBaseURL() string {
-	if c.cfg != nil && c.cfg.SidecarURL != "" {
-		return c.cfg.SidecarURL
-	}
-	return SidecarURL
-}
-
 func (c *MyConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
 	c.log.Info().
 		Str("user_id", string(login.ID)).
@@ -183,7 +179,18 @@ func (c *MyConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLog
 		connector: c,
 		phone:     phone,
 		longToken: token,
-		todus:     NewTodusHTTPClient(c.SidecarBaseURL(), phone, token),
+		todus:     NewTodusHTTPClient(SidecarURL, phone, token),
+	}
+
+	// Resolver nombre y avatar del usuario logueado desde el servidor ToDus.
+	profileCtx, profileCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	contacts, err := client.todus.Contacts(profileCtx, []string{phone})
+	profileCancel()
+	if err == nil && len(contacts) > 0 {
+		if contacts[0].Name != "" && login.RemoteProfile.Name == login.RemoteName {
+			login.RemoteProfile.Name = contacts[0].Name
+		}
+		_ = contacts[0].AvatarURL
 	}
 
 	login.Client = client

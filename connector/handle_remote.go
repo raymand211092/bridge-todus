@@ -13,6 +13,32 @@ import (
 	"sync"
 )
 
+// isTransientMediaError devuelve true si el error de descarga/subida de media
+// es transitorio (5xx del servidor, connection reset, timeout, etc.) y merece
+// un reintento automático sin avisar al usuario.
+func isTransientMediaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	// Errores de conexión / red
+	if strings.Contains(err.Error(), "EOF") ||
+		strings.Contains(err.Error(), "connection reset") ||
+		strings.Contains(err.Error(), "connection refused") ||
+		strings.Contains(err.Error(), "timed out") ||
+		strings.Contains(err.Error(), "i/o timeout") {
+		return true
+	}
+	// Errores 5xx del S3 o del sidecar
+	if strings.Contains(err.Error(), "HTTP 502") ||
+		strings.Contains(err.Error(), "HTTP 503") ||
+		strings.Contains(err.Error(), "HTTP 504") ||
+		strings.Contains(err.Error(), "Service Unavailable") ||
+		strings.Contains(err.Error(), "media fallo") {
+		return true
+	}
+	return false
+}
+
 // remoteMedia extrae la URL, el nombre y el tipo de Matrix de un adjunto ToDus.
 func remoteMedia(m TodusMessage) (string, string, event.MessageType) {
 	switch {
@@ -27,9 +53,15 @@ func remoteMedia(m TodusMessage) (string, string, event.MessageType) {
 		}
 		return url, name, event.MsgVideo
 	case m.VoiceURL != "":
-		return m.VoiceURL, "nota-de-voz.ogg", event.MsgAudio
+		return m.VoiceURL, "nota-de-voz.ogg", event.CapMsgVoice
 	case m.GifURL != "":
 		return m.GifURL, "animacion.gif", event.MsgImage
+	case m.StickerID != "":
+		// Los stikers de ToDus no traen URL en la stanza (url=''). El puente
+		// emite el evento m.sticker con los metadatos de BridgedSticker para
+		// que el cliente pueda identificar el sticker. La imagen real requiere
+		// resolver la CDN del pack (pendiente).
+		return "", "", event.CapMsgSticker
 	case m.URL != "":
 		name := m.FileName
 		if name == "" {
@@ -250,6 +282,28 @@ func (nc *MyNetworkClient) processIncomingMessage(m TodusMessage) {
 				quotePrefix = "> " + strings.ReplaceAll(quoted, "\n", "\n> ") + "\n\n"
 			}
 mediaURL, fileName, msgType := remoteMedia(m)
+			// Stickers: sin URL de imagen, pero con metadata de BridgedSticker.
+			if msgType == event.CapMsgSticker {
+				bst := &event.BridgedSticker{
+					Network: "todus",
+					ID:      m.StickerID,
+					PackURL: m.StickerPack,
+				}
+				content := &event.MessageEventContent{
+					MsgType: event.CapMsgSticker,
+					Body:    m.StickerName,
+					Info: &event.FileInfo{
+						BridgedSticker: bst,
+					},
+				}
+				return &bridgev2.ConvertedMessage{
+					ReplyTo: replyTo,
+					Parts: []*bridgev2.ConvertedMessagePart{{
+						Type:    event.EventSticker,
+						Content: content,
+					}},
+				}, nil
+			}
 			if mediaURL == "" {
 				content := &event.MessageEventContent{
 					MsgType: event.MsgText,
@@ -270,11 +324,23 @@ mediaURL, fileName, msgType := remoteMedia(m)
 
 			mediaData, err := nc.todus.DownloadMedia(ctx, mediaURL)
 			if err != nil {
+				// Si el error es transitorio (5xx del S3, connection reset, etc.)
+				// no enviamos aviso al usuario; el framework reintentará el
+				// procesamiento automáticamente. Solo notificamos errores
+				// permanentes (4xx, URLs expiradas, etc.).
+				if isTransientMediaError(err) {
+					nc.log.Warn().Err(err).Str("url", mediaURL).Msg("Media download failed (transient), will retry")
+					return nil, bridgev2.WrapErrorInStatus(err).WithSendNotice(false)
+				}
 				return nil, fmt.Errorf("%w: %w", bridgev2.ErrMediaDownloadFailed, err)
 			}
 			mime := http.DetectContentType(mediaData)
 			mxc, encrypted, err := intent.UploadMedia(ctx, portal.MXID, mediaData, fileName, mime)
 			if err != nil {
+				if isTransientMediaError(err) {
+					nc.log.Warn().Err(err).Str("url", mediaURL).Msg("Media upload failed (transient), will retry")
+					return nil, bridgev2.WrapErrorInStatus(err).WithSendNotice(false)
+				}
 				return nil, fmt.Errorf("%w: %w", bridgev2.ErrMediaReuploadFailed, err)
 			}
 
@@ -284,6 +350,7 @@ mediaURL, fileName, msgType := remoteMedia(m)
 			} else if forwardText != "" {
 				body = forwardText + fileName
 			}
+			isVoice := msgType == event.CapMsgVoice
 			content := &event.MessageEventContent{
 				MsgType:  msgType,
 				Body:     body,
@@ -294,6 +361,9 @@ mediaURL, fileName, msgType := remoteMedia(m)
 					MimeType: mime,
 					Size:     len(mediaData),
 				},
+			}
+			if isVoice {
+				content.MSC3245Voice = &event.MSC3245Voice{}
 			}
 			if replyFallbackHTML != "" {
 				capBody := body
@@ -375,4 +445,45 @@ func extractPhone(jid string) string {
 		return jid[:i]
 	}
 	return jid
+}
+
+// HandleMatrixMessageRemove se llama cuando un usuario borra un mensaje en Matrix.
+// Busca el ID de ToDus almacenado en la base de datos y lo reenvía al sidecar
+// para que se elimine del lado remoto.
+func (nc *MyNetworkClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridgev2.MatrixMessageRemove) error {
+	if msg == nil || msg.TargetMessage == nil || nc.todus == nil {
+		return nil
+	}
+	todusID := strings.TrimPrefix(string(msg.TargetMessage.ID), "todus-")
+	if todusID == "" {
+		return fmt.Errorf("no se pudo extraer el ID de ToDus del mensaje %s", msg.TargetMessage.ID)
+	}
+	portalID := string(msg.Portal.ID)
+	isGroup := strings.HasPrefix(portalID, groupPortalPrefix)
+	isChannel := strings.HasPrefix(portalID, channelPortalPrefix)
+
+	nc.log.Info().
+		Str("todus_msg_id", todusID).
+		Str("portal", portalID).
+		Bool("group", isGroup).
+		Msg("borrado desde Matrix, reenviando a ToDus")
+
+	var err error
+	switch {
+	case isGroup:
+		groupID := strings.TrimPrefix(portalID, groupPortalPrefix)
+		err = nc.todus.DeleteGroupMessage(ctx, groupID, todusID)
+	case isChannel:
+		// Los canales no soportan eliminación individual por ahora.
+		nc.log.Warn().Str("channel_id", todusID).Msg("borrado en canal: no soportado")
+		return nil
+	default:
+		err = nc.todus.DeleteMessage(ctx, portalID, todusID)
+	}
+	if err != nil {
+		nc.log.Warn().Err(err).Str("todus_msg_id", todusID).Msg("falló el borrado en ToDus")
+		return fmt.Errorf("delete to todus: %w", err)
+	}
+	nc.log.Info().Str("todus_msg_id", todusID).Msg("mensaje eliminado de ToDus")
+	return nil
 }

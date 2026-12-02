@@ -112,6 +112,26 @@ func (c *MyConnector) registerCommands() {
 				Args:    "<teléfono> <mensaje>",
 			},
 		},
+		// Override framework's generic relay command with our version
+		&commands.FullHandler{
+			Func:    fnTodusRelay,
+			Name:    "relay",
+			Help: commands.HelpMeta{
+				Section:     commands.HelpSectionChats,
+				Description: "Control del relay en esta sala o envío de mensajes directos",
+				Args:    "[on|off|<teléfono> <mensaje>]",
+			},
+		},
+		// Override framework's generic filter command (not supported in ToDus)
+		&commands.FullHandler{
+			Func:    fnTodusFilter,
+			Name:    "filter",
+			Help: commands.HelpMeta{
+				Section:     commands.HelpSectionChats,
+				Description: "Filtro de creación de portales (no soportado en ToDus)",
+				Args:    "<allow/deny> <chat ID> [receiver]",
+			},
+		},
 	)
 	c.log.Info().Msg("Comandos de ToDus registrados")
 }
@@ -497,4 +517,30 @@ func fnTodusRelayMessage(ce *commands.Event) {
 		return
 	}
 	ce.Reply("Mensaje enviado a `%s` (id `%s`).", phone, msgID)
+}
+
+// fnTodusRelay sobrescribe el comando genérico del framework relay
+func fnTodusRelay(ce *commands.Event) {
+	if len(ce.Args) == 0 {
+		// Sin argumentos: mostrar estado actual y ayuda
+		fnTodusRoot(ce)
+		return
+	}
+	
+	firstArg := strings.ToLower(strings.TrimSpace(ce.Args[0]))
+	if firstArg == "on" {
+		fnTodusRelayOn(ce)
+	} else if firstArg == "off" {
+		fnTodusRelayOff(ce)
+	} else if len(ce.Args) >= 2 {
+		// Comando de mensaje directo: redirigir a relay-message
+		fnTodusRelayMessage(ce)
+	} else {
+		ce.Reply("Uso: `$cmdprefix relay on` / `$cmdprefix relay off` / `$cmdprefix relay <teléfono> <mensaje>`")
+	}
+}
+
+// fnTodusFilter sobrescribe el comando genérico del framework filter
+func fnTodusFilter(ce *commands.Event) {
+	ce.Reply("El comando `filter` no está soportado en el puente ToDus. La creación de portales es automática.")
 }

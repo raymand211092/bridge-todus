@@ -18,6 +18,11 @@ const (
 	channelPortalPrefix = "channel:"
 )
 
+// Commands registers all ToDus bridge commands.
+// Only commands that are actually supported/usable by the ToDus bridge are included.
+// - relay: split into relay-on/relay-off and relay-message for clarity
+// - contacts, groups, channels, presence: list respective ToDus resources
+// - resync: re-establishes the ToDus session for offline messages
 func (c *MyConnector) registerCommands() {
 	proc, ok := c.bridge.Commands.(*commands.Processor)
 	if !ok {
@@ -70,21 +75,41 @@ func (c *MyConnector) registerCommands() {
 			},
 		},
 		&commands.FullHandler{
-			Func:    fnTodusRelay,
-			Name:    "relay",
-			Help: commands.HelpMeta{
-				Section:     commands.HelpSectionChats,
-				Description: "Activa el relay de la sala o envía un mensaje directo por ToDus",
-				Args:        "[on|off|<teléfono> <mensaje>]",
-			},
-		},
-		&commands.FullHandler{
 			Func:    fnTodusResync,
 			Name:    "resync",
 			Aliases: []string{"offline", "sincronizar"},
 			Help: commands.HelpMeta{
 				Section:     commands.HelpSectionChats,
 				Description: "Vuelve a conectar la sesión de ToDus para traer los mensajes offline",
+			},
+		},
+		// Relay commands: two separate handlers for clarity
+		&commands.FullHandler{
+			Func:    fnTodusRelayOn,
+			Name:    "relay-on",
+			Aliases: []string{"relay on"},
+			Help: commands.HelpMeta{
+				Section:     commands.HelpSectionChats,
+				Description: "Activa el relay de mensajes directos en esta sala",
+			},
+		},
+		&commands.FullHandler{
+			Func:    fnTodusRelayOff,
+			Name:    "relay-off",
+			Aliases: []string{"relay off"},
+			Help: commands.HelpMeta{
+				Section:     commands.HelpSectionChats,
+				Description: "Desactiva el relay de mensajes directos en esta sala",
+			},
+		},
+		&commands.FullHandler{
+			Func:    fnTodusRelayMessage,
+			Name:    "relay-message",
+			Aliases: []string{"dm", "mensaje-directo"},
+			Help: commands.HelpMeta{
+				Section:     commands.HelpSectionChats,
+				Description: "Envía un mensaje directo a un teléfono de ToDus desde esta sala",
+				Args:    "<teléfono> <mensaje>",
 			},
 		},
 	)
@@ -99,9 +124,10 @@ func fnTodusRoot(ce *commands.Event) {
 		"- `$cmdprefix groups` (`grupos`) — grupos de ToDus\n" +
 		"- `$cmdprefix channels` (`canales`) — canales a los que estas suscrito\n" +
 		"- `$cmdprefix presence` (`estados`) — presencia observada\n" +
-		"- `$cmdprefix relay on|off` — activar o desactivar el relay de esta sala\n" +
-		"- `$cmdprefix relay <telefono> <mensaje>` — mensaje directo por ToDus\n" +
 		"- `$cmdprefix resync` (`offline`) — reconectar la sesion y traer mensajes offline\n" +
+		"- `$cmdprefix relay on` — activar relay en esta sala\n" +
+		"- `$cmdprefix relay off` — desactivar relay en esta sala\n" +
+		"- `$cmdprefix relay-message <teléfono> <mensaje>` — enviar mensaje directo por ToDus\n" +
 		"Usa `$cmdprefix help <comando>` para el detalle de cada uno.")
 }
 
@@ -221,6 +247,7 @@ func truncate(s string, n int) string {
 	return string(r[:n-1]) + "…"
 }
 
+// fnTodusContacts responde a !todus contactos
 func fnTodusContacts(ce *commands.Event) {
 	nc, _, err := todusClientForEvent(ce)
 	if err != nil {
@@ -257,6 +284,7 @@ func fnTodusContacts(ce *commands.Event) {
 	ce.Reply(strings.TrimRight(b.String(), "\n"))
 }
 
+// fnTodusPresence responde a !todus presencia / !todus estados
 func fnTodusPresence(ce *commands.Event) {
 	nc, _, err := todusClientForEvent(ce)
 	if err != nil {
@@ -295,6 +323,7 @@ func fnTodusPresence(ce *commands.Event) {
 	ce.Reply(strings.TrimRight(b.String(), "\n"))
 }
 
+// fnTodusResync responde a !todus resync / !todus offline / !todus sincronizar
 func fnTodusResync(ce *commands.Event) {
 	nc, _, err := todusClientForEvent(ce)
 	if err != nil {
@@ -311,6 +340,7 @@ func fnTodusResync(ce *commands.Event) {
 	ce.Reply("Sesión de ToDus reiniciada. Los mensajes offline llegarán en unos segundos.")
 }
 
+// fnTodusGroups responde a !todus groups / !todus grupos
 func fnTodusGroups(ce *commands.Event) {
 	nc, _, err := todusClientForEvent(ce)
 	if err != nil {
@@ -363,6 +393,7 @@ func fnTodusGroups(ce *commands.Event) {
 	ce.Reply(strings.TrimRight(b.String(), "\n"))
 }
 
+// fnTodusChannels responde a !todus channels / !todus canales
 func fnTodusChannels(ce *commands.Event) {
 	nc, _, err := todusClientForEvent(ce)
 	if err != nil {
@@ -406,45 +437,41 @@ func fnTodusChannels(ce *commands.Event) {
 	ce.Reply(strings.TrimRight(b.String(), "\n"))
 }
 
-func fnTodusRelay(ce *commands.Event) {
-	nc, login, err := todusClientForEvent(ce)
+// fnTodusRelayOn activa el relay en la sala actual.
+func fnTodusRelayOn(ce *commands.Event) {
+	_, login, err := todusClientForEvent(ce)
 	if err != nil {
 		ce.Reply("%s", err)
 		return
 	}
-
-	if len(ce.Args) == 0 {
-		if ce.Portal == nil {
-			ce.Reply("Uso: `$cmdprefix relay <teléfono> <mensaje>` — envía un mensaje directo por ToDus.")
-			return
-		}
-		state := "desactivado"
-		if ce.Portal.RelayLoginID != "" {
-			state = fmt.Sprintf("activado (`%s`)", ce.Portal.RelayLoginID)
-		}
-		ce.Reply("Relay en esta sala: **%s**.\n\n- `$cmdprefix relay on` / `$cmdprefix relay off` — activar o desactivar relay.\n- `$cmdprefix relay <teléfono> <mensaje>` — enviar un mensaje directo por ToDus.", state)
+	if ce.Portal == nil {
+		ce.Reply("El relay solo se puede activar dentro de una sala del puente.")
 		return
 	}
+	if err := ce.Portal.SetRelay(ce.Ctx, login); err != nil {
+		ce.Reply("No se pudo activar el relay: %v", err)
+		return
+	}
+	ce.Reply("Relay activado con `%s`.", login.ID)
+}
 
-	switch strings.ToLower(ce.Args[0]) {
-	case "on", "off":
-		if ce.Portal == nil {
-			ce.Reply("El relay solo se puede activar dentro de una sala del puente.")
-			return
-		}
-		var relay *bridgev2.UserLogin
-		if strings.ToLower(ce.Args[0]) == "on" {
-			relay = login
-		}
-		if err := ce.Portal.SetRelay(ce.Ctx, relay); err != nil {
-			ce.Reply("No se pudo cambiar el relay: %v", err)
-			return
-		}
-		if relay == nil {
-			ce.Reply("Relay desactivado en esta sala.")
-		} else {
-			ce.Reply("Relay activado con `%s`.", relay.ID)
-		}
+// fnTodusRelayOff desactiva el relay en la sala actual.
+func fnTodusRelayOff(ce *commands.Event) {
+	if ce.Portal == nil {
+		ce.Reply("El relay solo se puede desactivar dentro de una sala del puente.")
+		return
+	}
+	if err := ce.Portal.SetRelay(ce.Ctx, nil); err != nil {
+		ce.Reply("No se pudo desactivar el relay: %v", err)
+		return
+	}
+	ce.Reply("Relay desactivado en esta sala.")
+}
+
+// fnTodusRelayMessage envía un mensaje directo a un teléfono de ToDus.
+func fnTodusRelayMessage(ce *commands.Event) {
+	if len(ce.Args) < 2 {
+		ce.Reply("Uso: `$cmdprefix relay-message <teléfono> <mensaje>`")
 		return
 	}
 
@@ -453,9 +480,15 @@ func fnTodusRelay(ce *commands.Event) {
 		ce.Reply("Teléfono inválido: `%s`. Usa el número con o sin `+`.", ce.Args[0])
 		return
 	}
+
 	body := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ce.RawArgs), ce.Args[0]))
 	if body == "" {
-		ce.Reply("Uso: `$cmdprefix relay <teléfono> <mensaje>`")
+		ce.Reply("Uso: `$cmdprefix relay-message <teléfono> <mensaje>`")
+		return
+	}
+	nc, _, err := todusClientForEvent(ce)
+	if err != nil {
+		ce.Reply("%s", err)
 		return
 	}
 	msgID, err := nc.todus.SendMessage(ce.Ctx, phone, body, "")

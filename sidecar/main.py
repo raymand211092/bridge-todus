@@ -700,6 +700,18 @@ def _force_reconnect(phone: str) -> None:
             raw.close()
     except Exception:
         pass
+    # Limpiar el estado de socket compartido del SDK. El listener
+    # reconecta solo (backoff de listen_messages, 3-20s) y al hacerlo
+    # registra el socket nuevo. Si _shared_sock_active quedara set
+    # sobre el socket cerrado, los envios en vuelo (incluida la
+    # peticion de cola offline de abajo) colisionarian con el socket
+    # muerto y lanzarian OSError [Errno 9] "Bad file descriptor".
+    # Con la bandera limpia, el _ensure_listener del retry bloquea
+    # hasta la reconexion y el pedido cae sobre el socket nuevo.
+    try:
+        client._set_shared_sock(None)
+    except Exception:
+        pass
     # Al volver la conexion, pedir la cola offline acumulada.
     _request_offline(phone)
 
@@ -729,6 +741,15 @@ def _request_offline(phone: str, attempts: int = 3) -> None:
                 )
                 log.info("[%s] offline: cola pedida (intento %d)", phone, attempt)
                 return
+            except OSError as e:
+                # Socket caido justo ahora (el watchdog forzo reconexion
+                # o el servidor cerro la conexion). El listener reconecta
+                # solo con backoff (3-20s) y registra el socket nuevo. No
+                # reintentar sobre el socket viejo: el _ensure_listener
+                # del siguiente intento bloquea hasta que se registre el
+                # nuevo, y el pedido cae sobre la conexion nueva.
+                log.warning("[%s] offline: socket caido (%s); reintentando tras la reconexion (intento %d/%d)",
+                            phone, e, attempt, attempts)
             except Exception:
                 log.exception("[%s] offline: fallo al pedir la cola (intento %d)",
                               phone, attempt)

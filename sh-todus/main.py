@@ -2218,6 +2218,13 @@ def _download_media_bytes(phone: str, url: str) -> tuple[bytes, str]:
     from todus.client.file import _download_headers, _needs_auth
     headers = _download_headers(client.token if _needs_auth(real) else "")
     resp = client.session.get(real, headers=headers, timeout=120)
+    if resp.status_code == 404:
+        # El objeto ya no existe en S3 (purgeado): 404 permanente, no es
+        # transitorio. El bridge responde con un texto de respaldo en vez
+        # del error generico "An error occurred".
+        log.warning("[%s] media 404 en S3 (objeto ya no existe): %s",
+                    phone, real.split("?")[0][:160])
+        raise HTTPException(404, "media no disponible: 404 en S3 de ToDus")
     resp.raise_for_status()
     data = resp.content
     # S3 devuelve HTTP 200 con un XML de error cuando la URL expiro/no esta
@@ -2268,7 +2275,7 @@ def media(body: MediaBody):
     except HTTPException:
         raise
     except Exception as e:
-        log.exception("media fallo para %s", body.phone)
+        log.warning("media fallo para %s: %s", body.phone, e)
         raise HTTPException(500, f"media fallo: {e}")
     return Response(content=data, media_type="application/octet-stream")
 

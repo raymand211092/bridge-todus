@@ -571,6 +571,10 @@ func (c *TodusHTTPClient) DownloadMedia(ctx context.Context, url string) ([]byte
 				lastErr = fmt.Errorf("media read: %w", readErr)
 			case resp.StatusCode >= 400:
 				lastErr = fmt.Errorf("media: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+				if resp.StatusCode == 404 {
+					// Permanente: el objeto ya no existe en S3; reintentar no sirve.
+					return nil, lastErr
+				}
 			case len(body) == 0:
 				lastErr = fmt.Errorf("media: respuesta vacia")
 			default:

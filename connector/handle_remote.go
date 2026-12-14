@@ -55,6 +55,13 @@ func isTransientMediaError(err error) bool {
 	return false
 }
 
+// isMediaNotFoundError detecta el 404 permanente: el adjunto ya no existe en
+// el S3 de ToDus (purgeado). No vale la pena reintentar; en lugar del aviso
+// generico "An error occurred" se postea un texto legible con la caption.
+func isMediaNotFoundError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "HTTP 404")
+}
+
 // remoteMedia extrae la URL, el nombre y el tipo de Matrix de un adjunto ToDus.
 func remoteMedia(m TodusMessage) (string, string, event.MessageType) {
 	switch {
@@ -340,6 +347,27 @@ mediaURL, fileName, msgType := remoteMedia(m)
 
 			mediaData, err := nc.todus.DownloadMedia(ctx, mediaURL)
 			if err != nil {
+				// 404 permanente: el adjunto ya no existe en el S3 de ToDus
+				// (purgeado). En vez del generico "An error occurred"
+				// posteamos un texto legible con la caption si hay.
+				if isMediaNotFoundError(err) {
+					nc.log.Warn().Str("url", mediaURL).Msg("Media 404: el adjunto ya no existe en S3 de ToDus; se envia texto de respaldo")
+					fallback := "📎 [media no disponible: el archivo ya no existe en el servidor de ToDus]"
+					if text := forwardText + quotePrefix + data; text != "" {
+						fallback += "\n" + text
+					}
+					content := &event.MessageEventContent{
+						MsgType: event.MsgText,
+						Body:    fallback,
+					}
+					return &bridgev2.ConvertedMessage{
+						ReplyTo: replyTo,
+						Parts: []*bridgev2.ConvertedMessagePart{{
+							Type:    event.EventMessage,
+							Content: content,
+						}},
+					}, nil
+				}
 				// Si el error es transitorio (5xx del S3, connection reset, etc.)
 				// no enviamos aviso al usuario; el framework reintentará el
 				// procesamiento automáticamente. Solo notificamos errores

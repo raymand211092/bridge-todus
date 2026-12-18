@@ -25,6 +25,11 @@ var (
 
 func displaynameFallback(name, phone string) string {
 	name = strings.TrimSpace(name)
+	// Limpieza de prefijos comunes en alias de ToDus que el usuario prefiere no ver
+	if len(name) > 1 && (strings.HasPrefix(name, "#") || strings.HasPrefix(name, "(")) {
+		name = strings.Trim(name, "#()")
+		name = strings.TrimSpace(name)
+	}
 	if name == "" || name == phone {
 		return phone
 	}
